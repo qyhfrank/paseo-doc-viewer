@@ -104,7 +104,7 @@ describe("audit: heavy() deadlines", () => {
     vi.useRealTimers();
     const started = performance.now();
     const ok = await renderPdfPage(file("ok.pdf"), 0, { maxWidth: 400, maxBytes: 6_000_000 });
-    expect(ok.image.width).toBe(400);
+    expect(ok.page.width).toBe(400);
     // The aborted render did not keep the worker busy: a new worker served the next page at once.
     expect(performance.now() - started).toBeLessThan(1_000);
     expect(pdfiumStats().spawns).toBe(spawns + 1);

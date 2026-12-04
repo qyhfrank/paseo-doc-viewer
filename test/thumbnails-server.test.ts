@@ -1,7 +1,7 @@
 import { setTimeout as realDelay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cacheKeys } from "../server/cache";
-import { renderPage, renderThumbnail } from "../server/documents";
+import { renderPdfFrame, renderThumbnail } from "../server/documents";
 import { pdfiumStats } from "../server/pdfium";
 import { heavy } from "../server/heavy";
 import { errorText, ERROR_MESSAGES } from "../shared/errors";
@@ -135,21 +135,21 @@ describe("PDF thumbnails", () => {
     await expect(renderThumbnail({ root, path: "statement.pdf" }, { index: 999, width: 160 })).rejects.toThrow(/out of range|999/i);
   });
 
-  it("opens a PDF for one call when not kept open, so the document being read stays held", async () => {
+  it("opens a PDF for one call when not kept open, and never closes the document being read", async () => {
     const files = Object.fromEntries(await Promise.all(["viewer", "a", "b", "c", "d", "e"].map(async (name) => [`${name}.pdf`, await textPdf([name])] as const)));
     const root = workspace(files);
-    const opens = () => pdfiumStats().opens;
-    await renderPage({ root, path: "viewer.pdf" }, { index: 0 });
-    const before = opens();
-    await renderThumbnail({ root, path: "viewer.pdf" }, { index: 0, width: 80, keepOpen: false });
-    expect(opens()).toBe(before);
+    const opens = (lane: "reader" | "background") => pdfiumStats(lane).opens;
+    await renderPdfFrame({ root, path: "viewer.pdf" }, { index: 0 });
+    const reader = opens("reader");
+    const background = opens("background");
     for (const name of "abcde") await renderThumbnail({ root, path: `${name}.pdf` }, { index: 0, width: 80, keepOpen: false });
-    expect(opens()).toBe(before + 5);
-    await renderPage({ root, path: "viewer.pdf" }, { index: 0, maxWidth: 640 });
-    expect(opens()).toBe(before + 5);
+    expect(opens("background")).toBe(background + 5);
     for (const name of "abcde") await renderThumbnail({ root, path: `${name}.pdf` }, { index: 0, width: 120 });
-    await renderPage({ root, path: "viewer.pdf" }, { index: 0, maxWidth: 480 });
-    expect(opens()).toBe(before + 11);
+    expect(opens("background")).toBe(background + 10);
+    await renderThumbnail({ root, path: "e.pdf" }, { index: 0, width: 140 });
+    expect(opens("background")).toBe(background + 10);
+    await renderPdfFrame({ root, path: "viewer.pdf" }, { index: 0, maxWidth: 480 });
+    expect(opens("reader")).toBe(reader);
   });
 
   it("keeps thumbnails in a cache of their own, so asking again neither renders again nor evicts pages", async () => {
@@ -197,22 +197,22 @@ describe("PDF thumbnails", () => {
     vi.resetModules();
     const fresh = await import("../server/documents");
     const { pdfium, pdfiumStats: stats } = await import("../server/pdfium");
-    await pdfium({ op: "open", key: "viewer", bytes: nestedFormPdf(9) });
-    const viewer = Array.from({ length: 3 }, () => pdfium({ op: "render", key: "viewer", index: 0, width: 800, height: 800 }, { timeoutMs: 10 * RPC_DEADLINE_MS }).catch((error: Error) => error));
+    await pdfium({ op: "open", key: "prefetch", bytes: nestedFormPdf(9) }, { lane: "background" });
+    const others = Array.from({ length: 3 }, () => pdfium({ op: "page", key: "prefetch", index: 0, maxWidth: 800, maxEdge: 800, maxBytes: 6_000_000, format: "png" }, { timeoutMs: 10 * RPC_DEADLINE_MS, lane: "background" }).catch((error: Error) => error));
     const card = () => fresh.renderThumbnail({ root, path: "fast.pdf" }, { index: 0, width: 80, keepOpen: false }).catch((error: Error) => error);
-    const { opens, spawns } = stats();
+    const { opens, spawns } = stats("background");
     const queued = card();
-    for (let waited = 0; stats().queued < viewer.length && waited < 10_000; waited += 10) await realDelay(10);
+    for (let waited = 0; stats("background").queued < others.length && waited < 10_000; waited += 10) await realDelay(10);
     await vi.advanceTimersByTimeAsync(RPC_DEADLINE_MS + 1);
     expect(errorText(await queued)).toBe(errorText(ERROR_MESSAGES.busy()));
-    expect(stats()).toMatchObject({ opens, spawns });
+    expect(stats("background")).toMatchObject({ opens, spawns });
     let settled = false;
     const again = card().finally(() => (settled = true));
     await realDelay(50);
     expect(settled).toBe(false);
     await vi.advanceTimersByTimeAsync(10 * RPC_DEADLINE_MS);
     expect(errorText(await again)).toBe(errorText(ERROR_MESSAGES.busy()));
-    await Promise.all(viewer);
+    await Promise.all(others);
   }, 30_000);
 
   it("answers a card listing an older revision after a stat, without rendering", async () => {

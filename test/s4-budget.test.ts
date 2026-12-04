@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { ZodType } from "zod";
-import { readBlocks, readMediaChunk, readRows, renderPage } from "../server/documents";
+import { readBlocks, readMediaChunk, readRows, renderPage, renderPdfFrame } from "../server/documents";
 import { MAX_RENDER_EDGE_PX, MAX_RESPONSE_BYTES, MEDIA_MAX_CHUNK_BYTES, RPC_DEADLINE_MS } from "../shared/limits";
-import { docBlocksRpc, docPageRpc, docRowsRpc, mediaChunkRpc } from "../shared/rpc";
+import { decodePageFrame } from "../shared/page-frame";
+import { docBlocksRpc, docPageRpc, docRowsRpc, mediaChunkRpc, pdfPageRpc } from "../shared/rpc";
 import { blankGrayPng, deckPptx, fakeMp4, imageHeavyDocx, noisePng } from "./fixtures/generators.ts";
 import { responseBytes, timed, workspace, workspaceWithFixtures } from "./helpers";
 
@@ -21,9 +22,11 @@ function expectImageWithinEdge(image: { width: number; height: number }) {
 describe("S4: every RPC response fits the relay budget", () => {
   it("S4: a 200 x 200 inch PDF page renders under MAX_RESPONSE_BYTES even when the client asks for 100000 px", async () => {
     const root = workspaceWithFixtures("huge-page.pdf");
-    const page = await withinBudget(docPageRpc, () => renderPage({ root, path: "huge-page.pdf" }, { index: 0, maxWidth: 100_000 }));
-    if (page.kind !== "pdf") throw new Error(`expected pdf page, got ${page.kind}`);
-    expectImageWithinEdge(page.image);
+    const { value: frame, ms } = await timed(() => renderPdfFrame({ root, path: "huge-page.pdf" }, { index: 0, maxWidth: 100_000 }));
+    expect(pdfPageRpc.output.safeParse(frame).success).toBe(true);
+    expect(frame.byteLength).toBeLessThanOrEqual(MAX_RESPONSE_BYTES);
+    expect(ms).toBeLessThan(RPC_DEADLINE_MS);
+    expectImageWithinEdge(decodePageFrame(frame));
   }, 60_000);
 
   it("S4: page render of a 10000x10000 image stays under MAX_RESPONSE_BYTES", async () => {

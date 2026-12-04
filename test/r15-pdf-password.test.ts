@@ -2,13 +2,14 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server";
 import { cacheKeys } from "../server/cache";
-import { openDocument, readPageText, renderPage } from "../server/documents";
-import { PDFIUM_IDLE_MS, pdfPageCount, readPdfPageText } from "../server/pdf";
+import { openDocument, readPageText } from "../server/documents";
+import { PDFIUM_IDLE_MS, openPdf, readPdfPageText } from "../server/pdf";
 import { errorCode } from "../shared/errors";
-import { docOpenRpc, docPageRpc, docTextRpc } from "../shared/rpc";
+import { decodePageFrame } from "../shared/page-frame";
+import { docOpenRpc, docTextRpc, pdfPageRpc } from "../shared/rpc";
 import { describeError } from "../client/format";
 import { passwordPrompt } from "../client/password";
-import { decodePng, inkRatio, workspaceWithFixtures } from "./helpers";
+import { inkRatio, pdfPage, workspaceWithFixtures } from "./helpers";
 
 const PASSWORD = "secret";
 const WRONG = "hunter2-wrong";
@@ -44,21 +45,20 @@ describe("R15: password-protected PDFs open with a password", () => {
 
     const ref = { root, path: "locked.pdf", password: PASSWORD };
     expect(await openDocument(ref)).toMatchObject({ kind: "pdf", pageCount: 3 });
-    const page = await renderPage(ref, { index: 1, maxWidth: 400 });
-    const plain = await renderPage({ root, path: "statement.pdf" }, { index: 1, maxWidth: 400 });
-    if (page.kind !== "pdf" || plain.kind !== "pdf") throw new Error("expected PDF pages");
-    expect(inkRatio(decodePng(page.image.data))).toBeGreaterThan(0.001);
-    expect(page.image.data).toBe(plain.image.data);
+    const page = await pdfPage(ref, { index: 1, maxWidth: 400 });
+    const plain = await pdfPage({ root, path: "statement.pdf" }, { index: 1, maxWidth: 400 });
+    expect(inkRatio(page.pixels())).toBeGreaterThan(0.001);
+    expect(Buffer.from(page.image).equals(Buffer.from(plain.image))).toBe(true);
     const text = await readPageText(ref, { index: 0 });
     expect(text).toMatchObject({ kind: "pdf", index: 0, pageCount: 3 });
-    expectNoPassword(required, incorrect, page, text);
+    expectNoPassword(required, incorrect, Buffer.from(page.bytes).toString("latin1"), text);
   });
 
   it("does not serve pages rendered with the password to requests without it", async () => {
     const root = workspaceWithFixtures("locked.pdf");
-    await renderPage({ root, path: "locked.pdf", password: PASSWORD }, { index: 0 });
+    await pdfPage({ root, path: "locked.pdf", password: PASSWORD }, { index: 0 });
     await readPageText({ root, path: "locked.pdf", password: PASSWORD }, { index: 0 });
-    expect(errorCode(await failure(() => renderPage({ root, path: "locked.pdf" }, { index: 0 })))).toBe("password_required");
+    expect(errorCode(await failure(() => pdfPage({ root, path: "locked.pdf" }, { index: 0 })))).toBe("password_required");
     expect(errorCode(await failure(() => readPageText({ root, path: "locked.pdf", password: WRONG }, { index: 0 })))).toBe(
       "password_incorrect",
     );
@@ -69,16 +69,16 @@ describe("R15: password-protected PDFs open with a password", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const root = workspaceWithFixtures("locked.pdf");
     const file = { path: join(root, "locked.pdf"), revision: "1", size: 1024, password: PASSWORD, passwordKey: "k1" };
-    expect(await pdfPageCount(file)).toBe(3);
+    expect(await openPdf(file)).toMatchObject({ pageCount: 3 });
     await vi.advanceTimersByTimeAsync(PDFIUM_IDLE_MS);
     expect(await readPdfPageText(file, 0)).toMatchObject({ pageCount: 3 });
     await vi.advanceTimersByTimeAsync(PDFIUM_IDLE_MS);
     const locked = { ...file, password: undefined, passwordKey: "" };
-    expect(errorCode(await failure(() => pdfPageCount(locked)))).toBe("password_required");
+    expect(errorCode(await failure(() => openPdf(locked)))).toBe("password_required");
   });
 
-  it("accepts the password on doc.open, doc.page and doc.text and passes it through the server", async () => {
-    for (const contract of [docOpenRpc, docPageRpc, docTextRpc]) {
+  it("accepts the password on doc.open, pdf.page and doc.text and passes it through the server", async () => {
+    for (const contract of [docOpenRpc, pdfPageRpc, docTextRpc]) {
       expect(contract.input.parse({ workspaceId: "ws", path: "a.pdf", index: 0, password: PASSWORD })).toMatchObject({ password: PASSWORD });
     }
     const root = workspaceWithFixtures("locked.pdf");
@@ -91,7 +91,7 @@ describe("R15: password-protected PDFs open with a password", () => {
     };
     const input = { workspaceId: "ws", path: "locked.pdf", password: PASSWORD };
     expect(await handlers.get("doc.open")!(input, { paseo })).toMatchObject({ pageCount: 3 });
-    expect(await handlers.get("doc.page")!({ ...input, index: 2 }, { paseo })).toMatchObject({ kind: "pdf", index: 2 });
+    expect(decodePageFrame((await handlers.get("pdf.page")!({ ...input, index: 2 }, { paseo })) as Uint8Array)).toMatchObject({ index: 2, pageCount: 3 });
     expect(await handlers.get("doc.text")!({ ...input, index: 2 }, { paseo })).toMatchObject({ kind: "pdf", index: 2 });
   });
 });

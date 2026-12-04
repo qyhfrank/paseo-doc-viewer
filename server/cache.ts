@@ -37,10 +37,14 @@ export function createMemo({ maxBytes, maxEntries }: { maxBytes: number; maxEntr
     for (const [key, entry] of entries) if (entry.path === path && !key.startsWith(`${path}\0${revision}\0`)) remove(key, entry);
   };
 
+  const idOf = (key: CacheKey) => `${key.path}\0${key.revision}\0${key.name}`;
+
   return {
     keys: (): string[] => [...entries.keys()],
+    // True for a value still being computed too.
+    has: (key: CacheKey): boolean => entries.has(idOf(key)),
     memo<T>(key: CacheKey, compute: () => Promise<T>, sizeOf: (value: T) => number = estimateBytes): Promise<T> {
-      const id = `${key.path}\0${key.revision}\0${key.name}`;
+      const id = idOf(key);
       const hit = entries.get(id);
       if (hit) {
         entries.delete(id);
@@ -72,4 +76,5 @@ export function createMemo({ maxBytes, maxEntries }: { maxBytes: number; maxEntr
 const shared = createMemo({ maxBytes: 128 * 1024 * 1024, maxEntries: 256 });
 
 export const memo = shared.memo;
+export const memoHas = shared.has;
 export const cacheKeys = shared.keys;

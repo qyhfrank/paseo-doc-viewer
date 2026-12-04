@@ -4,9 +4,9 @@ import { deflateRawSync } from "node:zlib";
 import UTIF from "utif2";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cacheKeys, memo } from "../server/cache";
-import { openDocument, readBlocks, readRows, renderPage } from "../server/documents";
+import { openDocument, readBlocks, readRows, renderPage, renderPdfFrame } from "../server/documents";
 import { ABANDON_GRACE_MS, heavy } from "../server/heavy";
-import { pdfPageCount } from "../server/pdf";
+import { openPdf } from "../server/pdf";
 import { pdfiumStats } from "../server/pdfium";
 import { SLIDE_TEXT_TRUNCATED } from "../server/pptx";
 import { decodeEntities } from "../server/html";
@@ -253,7 +253,7 @@ describe("R1f: a PDF is loaded once per revision", () => {
     const opens = pdfiumStats().opens;
     const root = workspace({ "three.pdf": await textPdf(["one", "two", "three"]) });
     await openDocument({ root, path: "three.pdf" });
-    for (const index of [0, 1, 2]) await renderPage({ root, path: "three.pdf" }, { index, maxWidth: 300 });
+    for (const index of [0, 1, 2]) await renderPdfFrame({ root, path: "three.pdf" }, { index, maxWidth: 300 });
     expect(pdfiumStats().opens - opens).toBe(1);
   });
 
@@ -262,10 +262,7 @@ describe("R1f: a PDF is loaded once per revision", () => {
     const root = workspace({ "small.pdf": await textPdf(["small"]), "big.pdf": await textPdf(["big"]) });
     const small = { path: join(root, "small.pdf"), revision: "1", size: MiB, passwordKey: "" };
     const big = { path: join(root, "big.pdf"), revision: "1", size: 300 * MiB, passwordKey: "" };
-    expect(await pdfPageCount(small)).toBe(1);
-    expect(await pdfPageCount(big)).toBe(1);
-    expect(await pdfPageCount(small)).toBe(1);
-    expect(await pdfPageCount(big)).toBe(1);
+    for (const file of [small, big, small, big]) expect(await openPdf(file)).toMatchObject({ pageCount: 1 });
     expect(pdfiumStats().opens - opens).toBe(4);
   });
 });

@@ -43,7 +43,7 @@ describe("review-hardening: PDFium worker", () => {
     const slow = new Uint8Array(nestedFormPdf(9));
     const ok = new Uint8Array(await textPdf(["hello"]));
     await pdfium({ op: "open", key: "rh-slow", bytes: slow });
-    const render = pdfium({ op: "render", key: "rh-slow", index: 0, width: 800, height: 800 }, { timeoutMs: 200 });
+    const render = pdfium({ op: "page", key: "rh-slow", index: 0, maxWidth: 800, maxEdge: 800, maxBytes: 6_000_000, format: "png" }, { timeoutMs: 200 });
     const queued = pdfium({ op: "open", key: "rh-ok", bytes: ok });
     await expect(render).rejects.toThrow();
     // The queued open never reached the worker; it could run on the replacement worker.
@@ -53,7 +53,7 @@ describe("review-hardening: PDFium worker", () => {
   it("fails queued calls on documents the replaced worker held", async () => {
     await pdfium({ op: "open", key: "rh-slow-2", bytes: new Uint8Array(nestedFormPdf(9)) });
     await pdfium({ op: "open", key: "rh-held", bytes: new Uint8Array(await textPdf(["held"])) });
-    const render = pdfium({ op: "render", key: "rh-slow-2", index: 0, width: 800, height: 800 }, { timeoutMs: 200 });
+    const render = pdfium({ op: "page", key: "rh-slow-2", index: 0, maxWidth: 800, maxEdge: 800, maxBytes: 6_000_000, format: "png" }, { timeoutMs: 200 });
     const lost = pdfium({ op: "text", key: "rh-held", index: 0 });
     const fresh = pdfium({ op: "open", key: "rh-fresh", bytes: new Uint8Array(await textPdf(["fresh"])) });
     await expect(render).rejects.toThrow();

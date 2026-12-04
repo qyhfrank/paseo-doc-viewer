@@ -5,13 +5,13 @@ import { DocumentViewStore } from "./server/documents-view";
 import { VisitStore } from "./server/visits";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { TurnDocsHost } from "./server/turn-docs";
-import { searchDocument, listRecent, openDocument, readBlocks, readMediaChunk, readPageText, readRows, readCell, renderPage, renderThumbnail, scanIssues, renderReviewPage } from "./server/documents";
+import { searchDocument, listRecent, openDocument, readBlocks, readMediaChunk, readPageText, readRows, readCell, renderPage, renderPdfFrame, renderThumbnail, scanIssues, renderReviewPage } from "./server/documents";
 import { searchGenerations } from "./server/search";
 import { workspacePath, workspaceRoot } from "./server/paths";
 import { forgetScan, hasDocuments, scannedDocuments } from "./server/recent";
 import { createTurnDocs } from "./server/turn-docs";
 import { viewerSettings } from "./shared/settings";
-import { docBlocksRpc, docIssuesRpc, docOpenRpc, docPageRpc, docRowsRpc, docCellRpc, docsRecentRpc, docsVisitRpc, docsAnyRpc, docTextRpc, docThumbnailRpc, mediaChunkRpc, fileInfoRpc, fileChunkRpc, docLocateRpc, docSearchRpc, tipsDismissRpc, tipsReadRpc, documentsViewReadRpc, documentsViewWriteRpc, viewerStateOpenedRevisionsRpc, viewerStateOpenedRpc, viewerStatePinRpc, viewerStateReadRpc, viewerStateReviewRpc, viewerStateWriteRpc, reviewPageImageRpc } from "./shared/rpc";
+import { docBlocksRpc, docIssuesRpc, docOpenRpc, docPageRpc, pdfPageRpc, docRowsRpc, docCellRpc, docsRecentRpc, docsVisitRpc, docsAnyRpc, docTextRpc, docThumbnailRpc, mediaChunkRpc, fileInfoRpc, fileChunkRpc, docLocateRpc, docSearchRpc, tipsDismissRpc, tipsReadRpc, documentsViewReadRpc, documentsViewWriteRpc, viewerStateOpenedRevisionsRpc, viewerStateOpenedRpc, viewerStatePinRpc, viewerStateReadRpc, viewerStateReviewRpc, viewerStateWriteRpc, reviewPageImageRpc } from "./shared/rpc";
 
 // Workspace roots are salted with the viewer-state secret, so the file does not reveal them.
 const visitStore = new VisitStore(stateDirectory(), async (root) => (await viewerStateStore.scannedKeys(root))(""));
@@ -38,6 +38,9 @@ export default function contribute(server: PluginServerContext) {
   ];
   server.handle(docOpenRpc, async ({ workspaceId, path, password }, { paseo }) =>
     openDocument({ root: await workspaceRoot(paseo, workspaceId), path, password }),
+  );
+  server.handle(pdfPageRpc, async ({ workspaceId, path, password, ...request }, { paseo }) =>
+    renderPdfFrame({ root: await workspaceRoot(paseo, workspaceId), path, password }, request),
   );
   server.handle(docPageRpc, async ({ workspaceId, path, password, ...request }, { paseo }) =>
     renderPage({ root: await workspaceRoot(paseo, workspaceId), path, password }, request),

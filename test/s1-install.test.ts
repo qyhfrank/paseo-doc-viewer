@@ -7,9 +7,11 @@ import { describe, expect, it, onTestFinished } from "vitest";
 import * as pluginRoot from "@getpaseo/plugin";
 import * as pluginServer from "@getpaseo/plugin/server";
 import * as zod from "zod";
+import { decodePngBytes } from "../server/raster";
 import { MAX_RESPONSE_BYTES } from "../shared/limits";
+import { decodePageFrame } from "../shared/page-frame";
 import { DOCUMENT_RPCS } from "../shared/rpc";
-import { PLUGIN_ROOT, decodePng, responseBytes, workspaceWithFixtures } from "./helpers";
+import { PLUGIN_ROOT, decodePng, workspaceWithFixtures } from "./helpers";
 import { compileLikePaseo, evaluateBundle } from "./paseo-compile";
 import { compileWithPaseo, PASEO_SOURCE, PASEO_SOURCE_MISSING } from "./paseo-real";
 
@@ -38,13 +40,13 @@ function specifiers(file: string): string[] {
 const isNode = (specifier: string) =>
   specifier.startsWith("node:") || builtinModules.includes(specifier.split("/")[0]);
 
-describe("S1: plugin installs on Paseo 0.13", () => {
-  it("S1: manifest and layout satisfy the Paseo 0.13.0 plugin contract", () => {
+describe("S1: plugin installs on Paseo 0.16", () => {
+  it("S1: manifest and layout satisfy the Paseo 0.16.0 plugin contract", () => {
     const manifest = JSON.parse(readFileSync(join(PLUGIN_ROOT, "paseo-plugin.json"), "utf8"));
     const pkg = JSON.parse(readFileSync(join(PLUGIN_ROOT, "package.json"), "utf8"));
 
     expect.soft(manifest.id).toBe("paseo-doc-viewer");
-    expect.soft(manifest.requirements?.paseo, "requirements.paseo").toBe(">=0.13.0");
+    expect.soft(manifest.requirements?.paseo, "requirements.paseo").toBe(">=0.16.0");
     expect.soft(manifest.build, "build installs runtime dependencies on git installs").toEqual([
       ["npm", "ci", "--omit=dev", "--ignore-scripts"],
     ]);
@@ -137,13 +139,11 @@ describe("S1: plugin installs on Paseo 0.13", () => {
         }),
       },
     };
-    const page = (await handlers.get("doc.page")!({ workspaceId: "ws-1", path: "statement.pdf", index: 0 }, { paseo })) as {
-      kind: string;
-      image: { data: string };
-    };
-    expect(page.kind).toBe("pdf");
-    expect(decodePng(page.image.data).width).toBeGreaterThan(0);
-    expect(responseBytes(page)).toBeLessThanOrEqual(MAX_RESPONSE_BYTES);
+    const frame = (await handlers.get("pdf.page")!({ workspaceId: "ws-1", path: "statement.pdf", index: 0 }, { paseo })) as Uint8Array;
+    expect(frame.byteLength).toBeLessThanOrEqual(MAX_RESPONSE_BYTES);
+    const page = decodePageFrame(frame);
+    expect(page).toMatchObject({ format: "png", index: 0, pageCount: 3 });
+    expect(decodePngBytes(page.image).width).toBe(page.width);
     const text = await handlers.get("doc.text")!({ workspaceId: "ws-1", path: "statement.pdf", index: 2 }, { paseo });
     expect(text).toMatchObject({ kind: "pdf", index: 2, pageCount: 3, truncated: false });
   }, 60_000);
@@ -167,10 +167,11 @@ describe("S1: plugin installs on Paseo 0.13", () => {
       expect(compiled.error, "compilePlugin error").toBeUndefined();
       expect(compiled.clientBundle.length).toBeGreaterThan(0);
       expect(compiled.handlers.sort()).toEqual(DOCUMENT_RPCS.map((rpc) => rpc.name).sort());
-      const page = compiled.page as { kind: string; image: { data: string } };
-      expect(page.kind).toBe("pdf");
-      expect(decodePng(page.image.data).width).toBeGreaterThan(0);
-      expect(responseBytes(page)).toBeLessThanOrEqual(MAX_RESPONSE_BYTES);
+      const frame = Buffer.from(compiled.page as string, "base64");
+      expect(frame.byteLength).toBeLessThanOrEqual(MAX_RESPONSE_BYTES);
+      const page = decodePageFrame(frame);
+      expect(page).toMatchObject({ format: "png", index: 0, pageCount: 3 });
+      expect(decodePngBytes(page.image).width).toBe(page.width);
       const webp = compiled.webp as { kind: string; image: { data: string } };
       expect(webp.kind).toBe("image-decoded");
       expect(decodePng(webp.image.data)).toMatchObject({ width: 64, height: 48 });

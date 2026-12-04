@@ -13,7 +13,7 @@
     "assets/listing/phone-hd.png"
   ],
   "requirements": {
-    "paseo": ">=0.13.0"
+    "paseo": ">=0.16.0"
   },
   "build": [
     [

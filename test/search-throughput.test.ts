@@ -1,6 +1,6 @@
 import { PDFDocument, StandardFonts } from "pdf-lib";
 import { describe, expect, it, vi } from "vitest";
-import { openDocument, renderPage, searchDocument } from "../server/documents";
+import { openDocument, renderPdfFrame, searchDocument } from "../server/documents";
 import { SearchGenerations } from "../server/search";
 import type { SearchCursor, SearchMatch } from "../shared/search";
 import { workspace } from "./helpers";
@@ -85,7 +85,7 @@ describe("search throughput", () => {
     const started = Date.now();
     const search = searchDocument(ref, "absent", null, 60_000).then(() => order.push("search"));
     const tick = new Promise<number>((resolve) => setTimeout(() => resolve(Date.now() - started), 0));
-    const render = renderPage(ref, { index: 0, maxWidth: 200 }).then(() => order.push("render"));
+    const render = renderPdfFrame(ref, { index: 0, maxWidth: 200 }).then(() => order.push("render"));
     const waited = await tick;
     await Promise.all([search, render]);
     expect(waited).toBeLessThan(150);

@@ -5,11 +5,10 @@ import { realpath } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readBlocks, readRows, renderPage } from "../server/documents";
 import { resolveInside, workspaceRoot } from "../server/paths";
-import { IMAGE_BUDGET_BYTES } from "../server/raster";
 import { errorCode } from "../shared/errors";
 import { MAX_RESPONSE_BYTES, XLSX_MAX_ROWS } from "../shared/limits";
 import { blankGrayPng, deckPptx, noisePng, textPdf } from "./fixtures/generators.ts";
-import { responseBytes, workspace } from "./helpers";
+import { pdfPage, responseBytes, workspace } from "./helpers";
 import { docxEntries, pptxEntries, rawZip, worksheetXml, xlsxEntries } from "./zip-builder";
 
 const siblings: string[] = [];
@@ -29,10 +28,9 @@ async function code(run: () => Promise<unknown>): Promise<string | null> {
 describe("R4: cache keys include the requested width", () => {
   it("renders the same PDF page at two widths", async () => {
     const root = workspace({ "a.pdf": await textPdf(["one"]) });
-    const narrow = await renderPage({ root, path: "a.pdf" }, { index: 0, maxWidth: 300 });
-    const wide = await renderPage({ root, path: "a.pdf" }, { index: 0, maxWidth: 600 });
-    if (narrow.kind !== "pdf" || wide.kind !== "pdf") throw new Error("expected pdf");
-    expect([narrow.image.width, wide.image.width]).toEqual([300, 600]);
+    const narrow = await pdfPage({ root, path: "a.pdf" }, { index: 0, maxWidth: 300 });
+    const wide = await pdfPage({ root, path: "a.pdf" }, { index: 0, maxWidth: 600 });
+    expect([narrow.width, wide.width]).toEqual([300, 600]);
   });
 
   it("renders the same image at two widths", async () => {
@@ -85,11 +83,9 @@ describe("R4: response budgets", () => {
     const image = await document.embedPng(noisePng(1600, 1600));
     document.addPage([800, 800]).drawImage(image, { x: 0, y: 0, width: 800, height: 800 });
     const root = workspace({ "noise.pdf": await document.save() });
-    const page = await renderPage({ root, path: "noise.pdf" }, { index: 0, maxWidth: 3000 });
-    if (page.kind !== "pdf") throw new Error("expected pdf");
-    expect(Buffer.from(page.image.data, "base64").length).toBeLessThanOrEqual(IMAGE_BUDGET_BYTES);
-    expect(page.image.width).toBeLessThan(3000);
-    expect(responseBytes(page)).toBeLessThanOrEqual(MAX_RESPONSE_BYTES);
+    const page = await pdfPage({ root, path: "noise.pdf" }, { index: 0, maxWidth: 3000 });
+    expect(page.bytes.byteLength).toBeLessThanOrEqual(MAX_RESPONSE_BYTES);
+    expect(page.width).toBeGreaterThan(0);
   }, 60_000);
 
   it("stops an xlsx window at the byte budget with 2000-character cells", async () => {

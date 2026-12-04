@@ -6,10 +6,12 @@ import * as pluginServer from "@getpaseo/plugin/server";
 import { describe, expect, it } from "vitest";
 import * as zod from "zod";
 import { renderPdfPage } from "../server/pdf";
+import { decodePngBytes } from "../server/raster";
 import { ERROR_MESSAGES } from "../shared/errors";
+import { decodePageFrame } from "../shared/page-frame";
 import { textPdf } from "./fixtures/generators.ts";
 import { nestedFormPdf } from "./fixtures/hostile";
-import { decodePng, longestBlockMs, workspace } from "./helpers";
+import { longestBlockMs, workspace } from "./helpers";
 import { compileLikePaseo, evaluateBundle } from "./paseo-compile";
 
 // Audit (post 0.4.0): PDFium rendered synchronously inside the plugin's only event loop, so heavy()'s
@@ -43,7 +45,7 @@ describe("audit: PDFium isolation", () => {
     const root = workspace({ "bomb.pdf": nestedFormPdf(10), "ok.pdf": await textPdf(["hello"]) });
     await expect(renderPdfPage(file(root, "bomb.pdf"), 0, fit)).rejects.toThrow(/could not be rendered/);
     const rendered = await renderPdfPage(file(root, "ok.pdf", "after"), 0, fit);
-    expect(rendered.image.width).toBe(800);
+    expect(rendered.page.width).toBe(800);
   }, 60_000);
 
   it("runs the PDFium worker from a server bundle compiled and evaluated like Paseo", async () => {
@@ -62,9 +64,10 @@ describe("audit: PDFium isolation", () => {
         }),
       },
     };
-    const page = (path: string) => handlers.get("doc.page")!({ workspaceId: "ws-1", path, index: 0, maxWidth: 400 }, { paseo });
+    const page = (path: string) => handlers.get("pdf.page")!({ workspaceId: "ws-1", path, index: 0, maxWidth: 400 }, { paseo });
     await expect(page("bomb.pdf")).rejects.toThrow(/could not be rendered/);
-    const rendered = (await page("ok.pdf")) as { image: { data: string } };
-    expect(decodePng(rendered.image.data).width).toBe(400);
+    const frame = decodePageFrame((await page("ok.pdf")) as Uint8Array);
+    expect(frame).toMatchObject({ format: "png", width: 400, index: 0, pageCount: 1 });
+    expect(decodePngBytes(frame.image).width).toBe(400);
   }, 60_000);
 });

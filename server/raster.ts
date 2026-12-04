@@ -205,19 +205,3 @@ export async function fitRgba(image: Rgba, fit: Fit): Promise<EncodedImage> {
   }
   throw new Error(ERROR_MESSAGES.tooLargeForBudget("Image"));
 }
-
-export async function fitRendered(
-  size: { width: number; height: number },
-  render: (width: number, height: number) => Promise<Rgba>,
-  fit: Fit,
-): Promise<EncodedImage> {
-  let scale = edgeScale(size.width, size.height, fit.maxWidth, fit.maxEdge);
-  for (let attempt = 0; attempt < MAX_FIT_ATTEMPTS; attempt++) {
-    const width = Math.max(1, Math.floor(size.width * scale));
-    const height = Math.max(1, Math.floor(size.height * scale));
-    const png = encodePng(await render(width, height));
-    if (png.length <= fit.maxBytes) return encoded("image/png", width, height, png);
-    scale *= Math.sqrt(fit.maxBytes / png.length) * 0.9;
-  }
-  throw new Error(ERROR_MESSAGES.tooLargeForBudget("Page"));
-}

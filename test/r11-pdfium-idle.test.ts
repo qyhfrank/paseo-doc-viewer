@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PDFIUM_IDLE_MS, pdfPageCount, readPdfPageText } from "../server/pdf";
+import { PDFIUM_IDLE_MS, openPdf, readPdfPageText } from "../server/pdf";
 import { pdfium, pdfiumStats } from "../server/pdfium";
 import { textPdf } from "./fixtures/generators.ts";
 import { nestedFormPdf } from "./fixtures/hostile";
@@ -23,7 +23,7 @@ describe("R11: PDFium is released after a minute without PDF work", () => {
   it("stops the PDFium worker once idle, then starts a new one on the next request", async () => {
     const file = await pdf("idle.pdf", ["one", "two"]);
 
-    expect(await pdfPageCount(file)).toBe(2);
+    expect(await openPdf(file)).toMatchObject({ pageCount: 2 });
     await vi.advanceTimersByTimeAsync(PDFIUM_IDLE_MS - 1);
     expect(await readPdfPageText(file, 1)).toMatchObject({ text: "two" });
     await vi.advanceTimersByTimeAsync(PDFIUM_IDLE_MS - 1);
@@ -38,14 +38,14 @@ describe("R11: PDFium is released after a minute without PDF work", () => {
   });
 
   it("does not recycle while a request is still running", async () => {
-    await pdfPageCount(await pdf("busy.pdf", ["busy"]));
+    await openPdf(await pdf("busy.pdf", ["busy"]));
     // A nested-form page takes about a second of real time to render.
     await pdfium({ op: "open", key: "r11-slow", bytes: nestedFormPdf(9) });
     const spawns = pdfiumStats().spawns;
-    const pending = pdfium({ op: "render", key: "r11-slow", index: 0, width: 800, height: 800 }, { timeoutMs: PDFIUM_IDLE_MS * 10 });
+    const pending = pdfium({ op: "page", key: "r11-slow", index: 0, maxWidth: 800, maxEdge: 800, maxBytes: 6_000_000, format: "png" }, { timeoutMs: PDFIUM_IDLE_MS * 10 });
     await vi.advanceTimersByTimeAsync(PDFIUM_IDLE_MS * 2);
     expect(pdfiumStats()).toMatchObject({ alive: true, spawns });
-    expect((await pending).data.length).toBe(800 * 800 * 4);
+    expect(await pending).toMatchObject({ format: "png", width: 800, height: 800 });
     await pdfium({ op: "close", key: "r11-slow" });
     await vi.advanceTimersByTimeAsync(PDFIUM_IDLE_MS);
     expect(pdfiumStats().alive).toBe(false);

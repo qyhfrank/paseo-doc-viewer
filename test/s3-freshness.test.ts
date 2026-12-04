@@ -2,17 +2,15 @@ import { realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import contribute from "../index.server";
-import { listRecent, openDocument, renderPage } from "../server/documents";
+import { listRecent, openDocument } from "../server/documents";
 import { forgetScan } from "../server/recent";
 import { RECENT_MAX_ENTRIES, RECENT_MAX_LIMIT } from "../shared/limits";
 import { docsRecentRpc, type DocsRecentList } from "../shared/rpc";
 import { textPdf } from "./fixtures/generators.ts";
-import { responseBytes, workspace } from "./helpers";
+import { pdfPage, responseBytes, workspace } from "./helpers";
 
 async function pageData(root: string, path: string, index = 0): Promise<string> {
-  const page = await renderPage({ root, path }, { index });
-  if (page.kind !== "pdf") throw new Error(`expected pdf page, got ${page.kind}`);
-  return page.image.data;
+  return Buffer.from((await pdfPage({ root, path }, { index })).image).toString("base64");
 }
 
 describe("S3: rebuilt documents render fresh", () => {

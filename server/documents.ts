@@ -18,7 +18,8 @@ import type {
   DocsRecentList,
   MediaChunkOutput,
 } from "../shared/rpc";
-import { estimateBytes, memo } from "./cache";
+import { encodePageFrame, PAGE_IMAGE_MIME_TYPES } from "../shared/page-frame";
+import { estimateBytes, memo, memoHas } from "./cache";
 import { isEncryptedOoxml } from "./cfb";
 import { csvCells, csvFullCell, csvWindow, indexCsv } from "./csv";
 import { recordCells, type FullValue } from "./data-table";
@@ -29,9 +30,11 @@ import { heavy } from "./heavy";
 import { animationAsGif, imageAnimation, imageSize, renderImage, type AnimationMimeType, type ImageFamily } from "./images";
 import { readChunk, sliceChunk, videoMimeType, audioMimeType } from "./media";
 import { resolveInside } from "./paths";
-import { pdfPageCount, readPdfPageText, renderPdfPage, searchPdfPage } from "./pdf";
+import { openPdf, readPdfPageText, renderPdfPage, searchPdfPage } from "./pdf";
+import type { PdfiumLane } from "./pdfium";
+import type { RenderedPage } from "./pdfium-worker";
 import { firstSlidePreview, loadDeck, readSlideTexts, renderSlide, type Deck } from "./pptx";
-import { IMAGE_BUDGET_BYTES, base64Capacity, decodeBudget, type Fit } from "./raster";
+import { IMAGE_BUDGET_BYTES, base64Capacity, decodeBudget, encoded, type EncodedImage, type Fit } from "./raster";
 import { recentDocuments, type RecentEntry } from "./recent";
 import { revisionOf } from "./revision";
 import { thumbnailCached, type ThumbnailRequest } from "./thumbnails";
@@ -59,6 +62,7 @@ interface DocumentFile {
 }
 
 type PageRequest = { index: number; maxWidth?: number };
+type PdfPageRequest = PageRequest & { prefetch?: boolean };
 type TextRequest = { index: number };
 type RowsRequest = { sheet: number; rowOffset: number; columnOffset: number; maxColumns?: number; maxRows?: number; detail?: boolean };
 type BlocksRequest = { cursor: number };
@@ -99,6 +103,8 @@ const XLSX_LIMITS: ZipLimits = {
 };
 const DOCX_MAX_MARKUP = 250_000;
 const THUMBNAIL_MAX_BYTES = 256 * 1024;
+// A page frame travels as bytes, so the whole response budget less its header is the image's.
+const PAGE_FRAME_MAX_BYTES = MAX_RESPONSE_BYTES - 64 * 1024;
 const HEAD_BYTES = 32;
 const OLE2 = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 const PASSWORD_KEY_SECRET = randomBytes(32);
@@ -136,15 +142,19 @@ async function locate(ref: DocumentRef): Promise<DocumentFile> {
   return { path, extension, kind, size: info.size, revision: revisionOf(info), password: ref.password, passwordKey: passwordKey(ref.password) };
 }
 
+const cacheKey = (file: DocumentFile, name: string) => ({ path: file.path, revision: file.revision, name: `${name}\0${file.passwordKey}` });
+
 const cached = <T>(file: DocumentFile, name: string, compute: () => Promise<T>, sizeOf?: (value: T) => number) =>
-  memo({ path: file.path, revision: file.revision, name: `${name}\0${file.passwordKey}` }, compute, sizeOf);
+  memo(cacheKey(file, name), compute, sizeOf);
 
 const heavyCached = <T>(file: DocumentFile, name: string, compute: (signal: AbortSignal) => Promise<T>, sizeOf?: (value: T) => number) =>
   cached(file, name, () => heavy(compute), sizeOf);
 
-function fitFor(maxWidth: number | undefined): Fit {
-  return { maxWidth: Math.min(maxWidth ?? DEFAULT_RENDER_WIDTH_PX, MAX_RENDER_EDGE_PX), maxBytes: IMAGE_BUDGET_BYTES };
+function fitFor(maxWidth: number | undefined, maxBytes = IMAGE_BUDGET_BYTES): Fit {
+  return { maxWidth: Math.min(maxWidth ?? DEFAULT_RENDER_WIDTH_PX, MAX_RENDER_EDGE_PX), maxBytes };
 }
+
+const pageImage = (page: RenderedPage): EncodedImage => encoded(PAGE_IMAGE_MIME_TYPES[page.format], page.width, page.height, page.data);
 
 function inRange(index: number, count: number, noun: string): void {
   if (index >= count) throw new Error(ERROR_MESSAGES.outOfRange(noun, index, count));
@@ -242,10 +252,14 @@ function imageHandler(kind: "image-raster" | "image-decoded", family: ImageFamil
 
 const HANDLERS: { readonly [K in DocumentKind]: KindHandler } = {
   pdf: {
-    open: async (file) => ({ kind: "pdf", revision: file.revision, pageCount: await heavy((signal) => pdfPageCount(file, signal)) }),
+    open: async (file) => ({ kind: "pdf", revision: file.revision, ...(await heavy((signal) => openPdf(file, signal))) }),
+    // The page-at-a-time viewer still reads PDFs through doc.page, as PNG in JSON.
     page: async (file, { index, maxWidth }) => {
       const fit = fitFor(maxWidth);
-      const { pageCount, image } = await heavyCached(file, `page\0${index}\0${fit.maxWidth}`, (signal) => renderPdfPage(file, index, fit, signal));
+      const { pageCount, image } = await heavyCached(file, `page-image\0${index}\0${fit.maxWidth}`, async (signal) => {
+        const { pageCount, page } = await renderPdfPage(file, index, fit, signal, { format: "png" });
+        return { pageCount, image: pageImage(page) };
+      });
       return { kind: "pdf", revision: file.revision, index, pageCount, image };
     },
     thumbnail: async (file, request) => {
@@ -253,7 +267,10 @@ const HANDLERS: { readonly [K in DocumentKind]: KindHandler } = {
       const edge = Math.min(width, THUMBNAIL_MAX_WIDTH_PX);
       // Twice the width covers a page map cell; a receipt-like page is not drawn longer than that.
       const fit = { maxWidth: edge, maxEdge: edge * 2, maxBytes: THUMBNAIL_MAX_BYTES };
-      const { pageCount, image } = await thumbnailCached(file, request, (signal) => renderPdfPage(file, index, fit, signal, { hold: keepOpen !== false }));
+      const { pageCount, image } = await thumbnailCached(file, request, async (signal) => {
+        const { pageCount, page } = await renderPdfPage(file, index, fit, signal, { hold: keepOpen !== false, lane: "background" });
+        return { pageCount, image: pageImage(page) };
+      });
       return { kind: "pdf", revision: file.revision, index, pageCount, image };
     },
     text: async (file, { index }) => ({
@@ -436,6 +453,33 @@ export async function openDocument(ref: DocumentRef): Promise<DocOpenOutput> {
   return openCached(await locate(ref));
 }
 
+// Prefetched pages still rendering, by cache key.
+const prefetching = new Map<string, Promise<Uint8Array<ArrayBuffer>>>();
+
+export async function renderPdfFrame(ref: DocumentRef, { index, maxWidth, prefetch = false }: PdfPageRequest): Promise<Uint8Array<ArrayBuffer>> {
+  const file = await locate(ref);
+  if (file.kind !== "pdf") throw new Error(ERROR_MESSAGES.unavailable("pdf.page", file.kind));
+  const fit = fitFor(maxWidth, PAGE_FRAME_MAX_BYTES);
+  const name = `page\0${index}\0${fit.maxWidth}`;
+  const render = (lane: PdfiumLane) => async (signal: AbortSignal) => {
+    const { pageCount, page } = await renderPdfPage(file, index, fit, signal, { lane });
+    return encodePageFrame({ format: page.format, width: page.width, height: page.height, index, pageCount, revision: file.revision, image: page.data });
+  };
+  const frameBytes = (frame: Uint8Array) => frame.byteLength;
+  const key = cacheKey(file, name);
+  if (!prefetch || memoHas(key)) return heavyCached(file, name, render("reader"), frameBytes);
+  // A prefetch renders on the background worker and enters the cache only once done, so a request
+  // for the same page, now visible, renders at once instead of waiting in the background lane.
+  const id = `${key.path}\0${key.revision}\0${key.name}`;
+  let pending = prefetching.get(id);
+  if (!pending) {
+    pending = heavy(render("background"), { lane: "background" }).finally(() => prefetching.delete(id));
+    prefetching.set(id, pending);
+  }
+  const frame = await pending;
+  return cached(file, name, async () => frame, frameBytes);
+}
+
 export async function renderPage(ref: DocumentRef, request: PageRequest): Promise<DocPageOutput> {
   const file = await locate(ref);
   return operation(file, "doc.page", "page")(file, request);
@@ -459,7 +503,8 @@ export async function renderReviewPage(ref: DocumentRef, { index, revision }: { 
   const file = await locate(ref);
   if (file.kind !== "pdf") throw new Error(ERROR_MESSAGES.unavailable("review.page-image", file.kind));
   if (file.revision !== revision) throw new Error(ERROR_MESSAGES.revisionChanged());
-  const { image } = await heavyCached(file, `review-page\0${index}`, (signal) => renderPdfPage(file, index, REVIEW_FIT, signal));
+  // Always PNG: the image is attached to a note for an agent to read, where JPEG artifacts cost legibility.
+  const image = await heavyCached(file, `review-page\0${index}`, async (signal) => pageImage((await renderPdfPage(file, index, REVIEW_FIT, signal, { format: "png" })).page));
   return { revision, index, image };
 }
 

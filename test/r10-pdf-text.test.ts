@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readPageText, renderPage } from "../server/documents";
+import { readPageText, renderPdfFrame } from "../server/documents";
 import { pdfiumStats } from "../server/pdfium";
 import { errorCode } from "../shared/errors";
 import { MAX_RESPONSE_BYTES, PDF_MAX_TEXT_CHARS } from "../shared/limits";
@@ -29,7 +29,7 @@ describe("R10: a PDF page's text can be read and copied", () => {
   it("shares the loaded document with page renders", async () => {
     const opens = pdfiumStats().opens;
     const root = workspace({ "shared.pdf": await textPdf(["one", "two"]) });
-    await renderPage({ root, path: "shared.pdf" }, { index: 0, maxWidth: 200 });
+    await renderPdfFrame({ root, path: "shared.pdf" }, { index: 0, maxWidth: 200 });
     await readPageText({ root, path: "shared.pdf" }, { index: 1 });
     expect(pdfiumStats().opens - opens).toBe(1);
   });

@@ -12,7 +12,7 @@ The Documents panel groups files by type and highlights what changed since your 
 
 ## Install
 
-Requires Paseo 0.13.0 or later with plugins enabled, and `npm` on the daemon host.
+Requires Paseo 0.16.0 or later with plugins enabled, and `npm` on the daemon host.
 
 Install the reviewed version from the [Paseo directory](https://paseo.sh/plugins/nkwib/doc-viewer):
 

@@ -23,11 +23,15 @@ const encodedImage = z.object({
   data: z.string(),
 });
 
+// Consecutive pages of one size, in points.
+const pageSizeRun = z.object({ count: z.number().int().positive(), width: z.number().positive(), height: z.number().positive() });
+export type PageSizeRun = z.infer<typeof pageSizeRun>;
+
 export const docOpenRpc = defineRpc({
   name: "doc.open",
   input: z.object({ ...documentRef, password }),
   output: z.discriminatedUnion("kind", [
-    z.object({ kind: z.literal("pdf"), revision, pageCount: z.number().int().nonnegative() }),
+    z.object({ kind: z.literal("pdf"), revision, pageCount: z.number().int().nonnegative(), pageSizes: z.array(pageSizeRun) }),
     z.object({ kind: z.literal("docx"), revision }),
     z.object({
       kind: z.enum(SHEET_KINDS),
@@ -52,6 +56,20 @@ export const docOpenRpc = defineRpc({
       animation: z.object({ mimeType: animationMimeType, size: z.number().int().positive() }).optional(),
     }),
   ]),
+});
+
+// A PDF page as a binary frame (shared/page-frame.ts), which needs Paseo 0.16.0. `prefetch` marks a
+// page nobody is looking at yet: it renders behind visible pages and may answer busy.
+export const pdfPageRpc = defineRpc({
+  name: "pdf.page",
+  input: z.object({
+    ...documentRef,
+    password,
+    index: z.number().int().nonnegative(),
+    maxWidth: z.number().int().positive().optional(),
+    prefetch: z.boolean().optional(),
+  }),
+  output: z.instanceof(Uint8Array),
 });
 
 export const docPageRpc = defineRpc({
@@ -414,10 +432,11 @@ export const reviewPageImageRpc = defineRpc({
 });
 export type ReviewPageImageOutput = RpcOutput<typeof reviewPageImageRpc>;
 
-export const DOCUMENT_RPCS = [docOpenRpc, docPageRpc, docThumbnailRpc, docTextRpc, docRowsRpc, docCellRpc, docIssuesRpc, docBlocksRpc, mediaChunkRpc, docsRecentRpc, docsVisitRpc, docsAnyRpc, fileInfoRpc, fileChunkRpc, docLocateRpc, docSearchRpc, viewerStateReadRpc, viewerStateWriteRpc, viewerStatePinRpc, viewerStateReviewRpc, viewerStateOpenedRpc, viewerStateOpenedRevisionsRpc, tipsReadRpc, tipsDismissRpc, documentsViewReadRpc, documentsViewWriteRpc, reviewPageImageRpc] as const;
+export const DOCUMENT_RPCS = [docOpenRpc, docPageRpc, pdfPageRpc, docThumbnailRpc, docTextRpc, docRowsRpc, docCellRpc, docIssuesRpc, docBlocksRpc, mediaChunkRpc, docsRecentRpc, docsVisitRpc, docsAnyRpc, fileInfoRpc, fileChunkRpc, docLocateRpc, docSearchRpc, viewerStateReadRpc, viewerStateWriteRpc, viewerStatePinRpc, viewerStateReviewRpc, viewerStateOpenedRpc, viewerStateOpenedRevisionsRpc, tipsReadRpc, tipsDismissRpc, documentsViewReadRpc, documentsViewWriteRpc, reviewPageImageRpc] as const;
 
 export type DocOpenInput = RpcInput<typeof docOpenRpc>;
 export type DocOpenOutput = RpcOutput<typeof docOpenRpc>;
+export type PdfPageInput = RpcInput<typeof pdfPageRpc>;
 export type DocPageInput = RpcInput<typeof docPageRpc>;
 export type DocPageOutput = RpcOutput<typeof docPageRpc>;
 export type DocThumbnailInput = RpcInput<typeof docThumbnailRpc>;

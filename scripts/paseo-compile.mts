@@ -1,7 +1,8 @@
 // Validates the manifest and compiles this plugin with Paseo's own code, then evaluates the server bundle with
 // Paseo's own evaluator, all loaded from a Paseo source checkout. Run with that checkout's tsx:
 //   <paseo>/node_modules/.bin/tsx scripts/paseo-compile.mts <paseo> <plugin-dir> <out-dir> <workspace>
-// Writes client.js, server.js and result.json ({ error } or { handlers, page, webp }) into out-dir.
+// Writes client.js, server.js and result.json ({ error } or { handlers, page, webp }) into out-dir; `page` is
+// the pdf.page frame in base64.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -47,6 +48,6 @@ const paseoApi = {
     }),
   },
 };
-const page = await handlers.get("doc.page")?.({ workspaceId: "ws-1", path: "statement.pdf", index: 0 }, { paseo: paseoApi });
+const frame = await handlers.get("pdf.page")?.({ workspaceId: "ws-1", path: "statement.pdf", index: 0 }, { paseo: paseoApi });
 const webp = await handlers.get("doc.page")?.({ workspaceId: "ws-1", path: "animated.webp", index: 0 }, { paseo: paseoApi });
-finish({ handlers: [...handlers.keys()], page, webp });
+finish({ handlers: [...handlers.keys()], page: Buffer.from(frame as Uint8Array).toString("base64"), webp });

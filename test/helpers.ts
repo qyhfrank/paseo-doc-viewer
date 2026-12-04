@@ -123,10 +123,20 @@ export function decodePng(base64: string): PNG {
   return PNG.sync.read(Buffer.from(base64, "base64"));
 }
 
-export function inkRatio(png: PNG): number {
+export function inkRatio(png: { width: number; height: number; data: Uint8Array }): number {
   let ink = 0;
   for (let i = 0; i < png.data.length; i += 4) {
     if (png.data[i] < 200 || png.data[i + 1] < 200 || png.data[i + 2] < 200) ink++;
   }
   return ink / (png.width * png.height);
+}
+
+// A PDF page as the reader gets it: the pdf.page frame, decoded, with the image's pixels.
+export async function pdfPage(ref: { root: string; path: string; password?: string }, request: { index: number; maxWidth?: number; prefetch?: boolean }) {
+  const { renderPdfFrame } = await import("../server/documents");
+  const { decodePageFrame } = await import("../shared/page-frame");
+  const { decodeJpegBytes, decodePngBytes } = await import("../server/raster");
+  const bytes = await renderPdfFrame(ref, request);
+  const frame = decodePageFrame(bytes);
+  return { ...frame, bytes, pixels: () => (frame.format === "png" ? decodePngBytes(frame.image) : decodeJpegBytes(frame.image)) };
 }

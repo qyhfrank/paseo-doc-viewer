@@ -1,6 +1,6 @@
 PDF and Office viewer lets you review the files your agents produce without leaving Paseo. Read PDF and Office documents, inspect spreadsheets and data, and send PDF page and PowerPoint slide notes to an agent. When a turn ends, a card lists the documents changed during that turn, with a button to open each one. The Documents panel highlights files changed since your last visit.
 
-Requires Paseo 0.13.0 or later on both the app and daemon.
+Requires Paseo 0.16.0 or later on both the app and daemon.
 
 Documents are rendered on the machine that runs your Paseo daemon, and the app only receives page images, text and table cells. This works on desktop, web and mobile, and over a relay connection, because the file never has to reach the device first. Everything it needs ships with the plugin: there is nothing to set up, and it does not use LibreOffice, Poppler, ffmpeg or any other program on the host.
 
