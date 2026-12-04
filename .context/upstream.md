@@ -6,6 +6,7 @@ Fork of nkwib/paseo-doc-viewer (remote `upstream`, branch `main`). A release is 
 
 | Area | Difference | Reason | Owner |
 | --- | --- | --- | --- |
+| Trackpad pinch zoom | Pinching on a trackpad, or Ctrl with a mouse wheel, zooms PDF pages, slides and images around the pointer in the desktop app and web browsers, and the browser itself no longer zooms. Upstream zooms by pinch only on phones. | The owner reads documents on the desktop app. Remove when upstream zooms by trackpad pinch. | OVERVIEW.md; client/use-pinch-zoom.ts |
 
 ### Fixes awaiting upstream
 
