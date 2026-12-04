@@ -1429,7 +1429,7 @@ try {
   await expect(page.getByRole("textbox", { name: "Search documents", exact: true })).toHaveValue("contract");
   await expect(page.getByRole("button", { name: /^Word, \d+ documents?$/ })).toHaveAttribute("aria-pressed", "true");
   await expect(viewButton("List view")).toHaveAttribute("aria-pressed", "true");
-  await page.getByRole("button", { name: /^All, \d+ documents$/ }).click();
+  await page.getByRole("button", { name: /^All, \d+ documents?$/ }).click();
   await page.getByRole("textbox", { name: "Search documents", exact: true }).fill("");
   await heading("Images").click();
   // A workspace without documents says what the scan did not reach, as a search that finds nothing does.
