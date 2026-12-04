@@ -8,7 +8,7 @@ import { RECENT_CUTS, type ReviewStatus } from "../shared/browse";
 import { KIND_REGISTRY, detectKind, extensionOf, kindForPath, type DocumentKind, type PagedRpc } from "../shared/kinds";
 import type {
   DocBlocksOutput,
-  DocOpenOutput,
+  DocOpened,
   DocPageOutput,
   ReviewPageImageOutput,
   DocRowsOutput,
@@ -70,7 +70,7 @@ type CellRequest = { sheet: number; row: number; column: number | null };
 type ChunkRequest = { offset: number; length: number; mimeType?: AnimationMimeType };
 
 interface KindHandler {
-  open(file: DocumentFile): Promise<DocOpenOutput>;
+  open(file: DocumentFile): Promise<DocOpened>;
   page?(file: DocumentFile, request: PageRequest): Promise<DocPageOutput>;
   thumbnail?(file: DocumentFile, request: ThumbnailRequest): Promise<DocThumbnailOutput>;
   text?(file: DocumentFile, request: TextRequest): Promise<DocTextOutput>;
@@ -436,11 +436,11 @@ function operation<K extends Exclude<keyof KindHandler, "open">>(
   return handler;
 }
 
-function openCached(file: DocumentFile): Promise<DocOpenOutput> {
+function openCached(file: DocumentFile): Promise<DocOpened> {
   return cached(file, "open", () => HANDLERS[file.kind].open(file));
 }
 
-export async function openDocument(ref: DocumentRef): Promise<DocOpenOutput> {
+export async function openDocument(ref: DocumentRef): Promise<DocOpened> {
   return openCached(await locate(ref));
 }
 

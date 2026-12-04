@@ -23,19 +23,36 @@ const encodedImage = z.object({
   data: z.string(),
 });
 
+// What every opened document carries: the workspace path it was opened by, and the reading position
+// saved for it (absent when the saved state could not be read).
+const opened = {
+  revision,
+  path: z.string().min(1),
+  saved: z.object({ position: viewerPosition }).nullable().optional(),
+};
 // Consecutive pages of one size, in points.
 const pageSizeRun = z.object({ count: z.number().int().positive(), width: z.number().positive(), height: z.number().positive() });
 export type PageSizeRun = z.infer<typeof pageSizeRun>;
 
+// A Paseo file tab names its file by the absolute path on the host; `absolutePath` must resolve inside
+// the workspace.
 export const docOpenRpc = defineRpc({
   name: "doc.open",
-  input: z.object({ ...documentRef, password }),
+  input: z.union([
+    z.object({ ...documentRef, password }),
+    z.object({ workspaceId: z.string().min(1), absolutePath: z.string().min(1), password }),
+  ]),
   output: z.discriminatedUnion("kind", [
-    z.object({ kind: z.literal("pdf"), revision, pageCount: z.number().int().nonnegative(), pageSizes: z.array(pageSizeRun) }),
-    z.object({ kind: z.literal("docx"), revision }),
+    z.object({
+      kind: z.literal("pdf"),
+      ...opened,
+      pageCount: z.number().int().nonnegative(),
+      pageSizes: z.array(pageSizeRun),
+    }),
+    z.object({ kind: z.literal("docx"), ...opened }),
     z.object({
       kind: z.enum(SHEET_KINDS),
-      revision,
+      ...opened,
       sheets: z.array(
         z.object({
           name: z.string(),
@@ -46,11 +63,11 @@ export const docOpenRpc = defineRpc({
       ),
       sheetsTruncated: z.boolean().optional(),
     }),
-    z.object({ kind: z.literal("pptx"), revision, slideCount: z.number().int().nonnegative() }),
-    z.object({ kind: z.enum(["video", "audio"]), revision, mimeType: z.string(), size: z.number().int().nonnegative() }),
+    z.object({ kind: z.literal("pptx"), ...opened, slideCount: z.number().int().nonnegative() }),
+    z.object({ kind: z.enum(["video", "audio"]), ...opened, mimeType: z.string(), size: z.number().int().nonnegative() }),
     z.object({
       kind: z.enum(["image-raster", "image-decoded"]),
-      revision,
+      ...opened,
       width: z.number().int().positive(),
       height: z.number().int().positive(),
       animation: z.object({ mimeType: animationMimeType, size: z.number().int().positive() }).optional(),
@@ -429,6 +446,9 @@ export const DOCUMENT_RPCS = [docOpenRpc, docPageRpc, pdfPageRpc, docThumbnailRp
 
 export type DocOpenInput = RpcInput<typeof docOpenRpc>;
 export type DocOpenOutput = RpcOutput<typeof docOpenRpc>;
+type WithoutOpened<T> = T extends unknown ? Omit<T, "path" | "saved"> : never;
+// What opening the file itself yields; the RPC adds the path and the saved position.
+export type DocOpened = WithoutOpened<DocOpenOutput>;
 export type PdfPageInput = RpcInput<typeof pdfPageRpc>;
 export type DocPageInput = RpcInput<typeof docPageRpc>;
 export type DocPageOutput = RpcOutput<typeof docPageRpc>;

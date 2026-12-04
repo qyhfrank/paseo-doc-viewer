@@ -26,6 +26,24 @@ export async function workspaceRoot(paseo: PluginHandlerContext["paseo"], worksp
   throw new Error(ERROR_MESSAGES.workspaceNotFound(workspaceId));
 }
 
+const ROOT_CACHE_MS = 5_000;
+
+// Every RPC starts by asking the daemon for its workspace's root. This remembers each answer for a few
+// seconds, so the RPCs of one screen share a lookup. A lookup that fails is not kept.
+export function cachedWorkspaceRoots(lookup = workspaceRoot, now: () => number = Date.now): typeof workspaceRoot {
+  const roots = new Map<string, { root: Promise<string>; expires: number }>();
+  return (paseo, workspaceId) => {
+    const hit = roots.get(workspaceId);
+    if (hit && hit.expires > now()) return hit.root;
+    const entry = { root: lookup(paseo, workspaceId), expires: now() + ROOT_CACHE_MS };
+    roots.set(workspaceId, entry);
+    entry.root.catch(() => {
+      if (roots.get(workspaceId) === entry) roots.delete(workspaceId);
+    });
+    return entry.root;
+  };
+}
+
 function notFound(path: string) {
   return (error: NodeJS.ErrnoException): never => {
     throw error.code === "ENOENT" || error.code === "ENOTDIR" ? new Error(ERROR_MESSAGES.fileNotFound(path)) : error;

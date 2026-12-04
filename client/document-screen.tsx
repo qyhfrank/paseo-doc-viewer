@@ -6,7 +6,7 @@ import { type PluginOpenScreenInput, type PluginScreenProps, useRpc } from "@get
 import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
-import { docOpenRpc, type DocOpenOutput } from "../shared/rpc";
+import { docLocateRpc, docOpenRpc, type DocOpenOutput } from "../shared/rpc";
 import { BlocksViewer } from "./blocks-viewer";
 import { originalReachable } from "./format";
 import { PageViewer } from "./page-viewer";
@@ -32,7 +32,9 @@ import { OpenChooser } from "./open-chooser";
 // The Documents panel embeds this screen and passes its own opener, so stepping stays in the panel.
 // `phone` is the host's layout; the panel passes a compact layout for its narrow widths too.
 // A Paseo file tab passes `chooser={false}`: Paseo opened the file, so how documents open does not apply.
-export function DocumentScreen({ host, theme, layout, params, openDocument: open = openHostScreen, phone = layout.compact, chooser = true }: Pick<PluginScreenProps, "host" | "theme" | "layout" | "params"> & {
+// It names the file by `absolutePath`, its path on the host; doc.open answers with the workspace path.
+export function DocumentScreen({ host, theme, layout, params, absolutePath, openDocument: open = openHostScreen, phone = layout.compact, chooser = true }: Pick<PluginScreenProps, "host" | "theme" | "layout" | "params"> & {
+  absolutePath?: string;
   openDocument?: (input: PluginOpenScreenInput) => void;
   phone?: boolean;
   chooser?: boolean;
@@ -40,31 +42,41 @@ export function DocumentScreen({ host, theme, layout, params, openDocument: open
   const { ref, onLayout, bottomInset } = useBottomInset();
   const styles = useMemo(() => makeStyles(theme, layout.compact, bottomInset, phone), [theme, layout.compact, bottomInset, phone]);
   const workspaceId = params.workspaceId ?? "";
-  const path = params.path ?? "";
-  const documentKey = `${workspaceId}\0${path}`;
-  const siblings = useMemo(() => parseSiblings(params.siblings), [params.siblings]);
-  const position = siblingPosition(siblings, path);
-  const stepper = position && siblings ? (
-    <SiblingStepper position={position} theme={theme} styles={styles} onOpen={(next) => open(documentScreen(workspaceId, next, siblings))} />
-  ) : null;
+  const source = absolutePath ?? params.path ?? "";
+  const documentKey = `${workspaceId}\0${source}`;
   const [unlock, setUnlock] = useState<{ documentKey: string; password: string; attempt: number } | null>(null);
   const unlocked = unlock?.documentKey === documentKey ? unlock : null;
   const password = unlocked?.password;
   const openDocument = useRpc(docOpenRpc);
   const opened = useQuery({
-    ...documentQueryOptions(workspaceId, path, unlocked?.attempt ?? 0),
-    queryFn: () => openDocument({ workspaceId, path, password }),
+    ...documentQueryOptions(workspaceId, source, unlocked?.attempt ?? 0),
+    queryFn: () => openDocument(absolutePath === undefined ? { workspaceId, path: source, password } : { workspaceId, absolutePath, password }),
     retry: false,
   });
+  // A file tab's document that did not open still offers its original, which is read by workspace path.
+  const locate = useRpc(docLocateRpc);
+  const located = useQuery({
+    queryKey: ["doc.locate", workspaceId, absolutePath],
+    queryFn: () => locate({ workspaceId, absolutePath: absolutePath ?? "" }),
+    enabled: absolutePath !== undefined && opened.error !== null && !opened.data,
+    retry: false,
+    staleTime: Infinity,
+  });
+  const path = opened.data?.path ?? params.path ?? located.data?.path ?? "";
+  const siblings = useMemo(() => parseSiblings(params.siblings), [params.siblings]);
+  const position = siblingPosition(siblings, path);
+  const stepper = position && siblings ? (
+    <SiblingStepper position={position} theme={theme} styles={styles} onOpen={(next) => open(documentScreen(workspaceId, next, siblings))} />
+  ) : null;
   const prompt = passwordPrompt(opened.error);
   const checking = unlocked !== null && opened.status === "pending";
   // A renamed or deleted file must not keep showing its cached pages.
   const gone = opened.error !== null && !originalReachable(opened.error);
   // The original stays downloadable when the preview cannot open.
-  const download = workspaceId && kindForPath(path) ? <DownloadOriginal key={documentKey} workspaceId={workspaceId} path={path} theme={theme} styles={styles} standalone /> : null;
+  const download = workspaceId && path && kindForPath(path) ? <DownloadOriginal key={documentKey} workspaceId={workspaceId} path={path} theme={theme} styles={styles} standalone /> : null;
 
   let body: ReactNode;
-  if (!workspaceId || !path) {
+  if (!workspaceId || !source) {
     body = (
       <View style={styles.screen}>
         <MessageState theme={theme} styles={styles} icon="FileX" title="No document selected" />
@@ -101,7 +113,8 @@ export function DocumentScreen({ host, theme, layout, params, openDocument: open
     );
   } else {
     body = (
-      <DocumentBody key={documentKey} document={opened.data} workspaceId={workspaceId} path={path} password={password} compact={layout.compact}
+      <DocumentBody key={documentKey} document={opened.data} saved={opened.isFetchedAfterMount ? opened.data.saved : undefined}
+        workspaceId={workspaceId} path={path} password={password} compact={layout.compact}
         reviewScope={reviewScope(host?.id, workspaceId)} stepper={stepper} theme={theme} styles={styles} />
     );
   }
@@ -115,6 +128,7 @@ export function DocumentScreen({ host, theme, layout, params, openDocument: open
 
 function ViewerContent({
   document,
+  saved,
   workspaceId,
   path,
   password,
@@ -131,13 +145,15 @@ function ViewerContent({
   compact: boolean;
   onActivePage?: (index: number) => void;
   document: DocOpenOutput;
+  // The reading position a fresh doc.open returned; undefined while only an earlier answer is at hand.
+  saved: DocOpenOutput["saved"];
   workspaceId: string;
   path: string;
   password?: string;
   theme: PluginScreenProps["theme"];
   styles: Styles;
 }) {
-  const position = useViewerPosition(workspaceId, path);
+  const position = useViewerPosition(workspaceId, path, saved);
   const remembers = ["pdf", "pptx", "image-raster", "image-decoded", "xlsx", "csv", "jsonl", "parquet"].includes(document.kind);
   if (remembers && !position.ready) return <LoadingState theme={theme} styles={styles} />;
   const common = { workspaceId, path, revision: document.revision, theme, styles, navigation };

@@ -16,13 +16,13 @@ describe("audit: xlsx dimensions beyond safe integers", () => {
   it("opens a sheet whose dimension row is absurd", async () => {
     const root = book(`<row r="1"><c r="A1" t="inlineStr"><is><t>ok</t></is></c></row>`, "A1:B99999999999999999999");
     const opened = await openDocument({ root, path: "book.xlsx" });
-    expect(docOpenRpc.output.safeParse(opened).success).toBe(true);
+    expect(docOpenRpc.output.safeParse({ ...opened, path: "book.xlsx" }).success).toBe(true);
   });
 
   it("opens a sheet whose dimension column letters are absurd", async () => {
     const root = book(`<row r="1"><c r="A1" t="inlineStr"><is><t>ok</t></is></c></row>`, "A1:ZZZZZZZZZZZZZ1");
     const opened = await openDocument({ root, path: "book.xlsx" });
-    expect(docOpenRpc.output.safeParse(opened).success).toBe(true);
+    expect(docOpenRpc.output.safeParse({ ...opened, path: "book.xlsx" }).success).toBe(true);
   });
 
   it("reads rows when one cell reference is absurd", async () => {

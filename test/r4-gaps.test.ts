@@ -4,7 +4,7 @@ import { PDFDocument } from "pdf-lib";
 import { realpath } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readBlocks, readRows, renderPage } from "../server/documents";
-import { resolveInside, workspaceRoot } from "../server/paths";
+import { cachedWorkspaceRoots, resolveInside, workspaceRoot } from "../server/paths";
 import { errorCode } from "../shared/errors";
 import { MAX_RESPONSE_BYTES, XLSX_MAX_ROWS } from "../shared/limits";
 import { blankGrayPng, deckPptx, noisePng, textPdf } from "./fixtures/generators.ts";
@@ -74,6 +74,26 @@ describe("R4: workspace containment and lookup", () => {
     const paseo = { workspaces: { list: async ({ page }: { page: { cursor?: string } }) => pages[page.cursor ?? "start"] } };
     expect(await workspaceRoot(paseo as never, "ws-b")).toBe(await import("node:fs/promises").then((fs) => fs.realpath(second)));
     expect(await workspaceRoot(paseo as never, "ws-a")).toBe(await import("node:fs/promises").then((fs) => fs.realpath(first)));
+  });
+
+  it("remembers a workspace's root for five seconds, and never a lookup that failed", async () => {
+    let clock = 0;
+    const lookup = vi.fn(async (_paseo: unknown, workspaceId: string) => {
+      if (workspaceId === "gone") throw new Error("Workspace not found");
+      return `/roots/${workspaceId}`;
+    });
+    const rootOf = cachedWorkspaceRoots(lookup as never, () => clock);
+    expect(await rootOf({} as never, "ws-a")).toBe("/roots/ws-a");
+    clock = 4_999;
+    expect(await rootOf({} as never, "ws-a")).toBe("/roots/ws-a");
+    expect(await rootOf({} as never, "ws-b")).toBe("/roots/ws-b");
+    expect(lookup).toHaveBeenCalledTimes(2);
+    clock = 5_000;
+    expect(await rootOf({} as never, "ws-a")).toBe("/roots/ws-a");
+    expect(lookup).toHaveBeenCalledTimes(3);
+    await expect(rootOf({} as never, "gone")).rejects.toThrow("Workspace not found");
+    await expect(rootOf({} as never, "gone")).rejects.toThrow("Workspace not found");
+    expect(lookup).toHaveBeenCalledTimes(5);
   });
 });
 

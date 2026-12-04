@@ -1,11 +1,19 @@
 import { mkdirSync, realpathSync, symlinkSync } from "node:fs";
 import { basename, join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import contribute from "../index.server";
 import { openDocument } from "../server/documents";
 import { workspacePath } from "../server/paths";
-import { docLocateRpc } from "../shared/rpc";
+import { docLocateRpc, docOpenRpc, viewerStateWriteRpc } from "../shared/rpc";
 import { workspace, workspaceWithFixtures } from "./helpers";
+
+// The handlers read saved viewer state: keep it out of the user's own state folder.
+vi.hoisted(() => {
+  const { mkdtempSync } = require("node:fs") as typeof import("node:fs");
+  const { tmpdir } = require("node:os") as typeof import("node:os");
+  const { join } = require("node:path") as typeof import("node:path");
+  process.env.PASEO_DOC_VIEWER_STATE_DIR = mkdtempSync(join(tmpdir(), "viewer-state-"));
+});
 
 const OUTSIDE = /outside the workspace/i;
 
@@ -85,5 +93,45 @@ describe("doc.locate: a file tab's absolute path as a workspace path", () => {
     expect(located).toEqual({ path: "statement.pdf" });
     await expect(openDocument({ root, path: located.path })).resolves.toMatchObject({ kind: "pdf" });
     await expect(handlers.get("doc.locate")!({ workspaceId: "ws", absolutePath: "/etc/hosts" }, { paseo })).rejects.toThrow(OUTSIDE);
+  });
+});
+
+describe("doc.open: a file tab opens by its absolute path in one call", () => {
+  function daemon(root: string) {
+    const handlers = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>();
+    contribute({ registerSettings: () => ({ read: async () => null, subscribe: () => () => {} }), on: () => () => {}, handle: (contract: { name: string }, handler: never) => handlers.set(contract.name, handler) } as never);
+    const list = vi.fn(async () => ({ entries: [{ id: "ws", workspaceDirectory: root }], pageInfo: { hasMore: false } }));
+    const call = (name: string, input: unknown) => handlers.get(name)!(input, { paseo: { workspaces: { list } } });
+    const open = async (input: object) => docOpenRpc.output.parse(await call("doc.open", docOpenRpc.input.parse({ workspaceId: "ws", ...input })));
+    return { call, open, list };
+  }
+
+  it("answers with the workspace path, every page's size and the saved position", async () => {
+    const root = workspaceWithFixtures("statement.pdf");
+    const { call, open, list } = daemon(root);
+    const first = await open({ absolutePath: join(root, "statement.pdf") });
+    expect(first).toMatchObject({ kind: "pdf", path: "statement.pdf", pageCount: 3, saved: null });
+    if (first.kind !== "pdf") throw new Error("expected a PDF");
+    expect(first.pageSizes).toEqual([{ count: 3, width: 595.2, height: 841.92 }]);
+
+    const position = { type: "page", index: 2, zoom: 1.5, text: false };
+    await call("viewer-state.write", viewerStateWriteRpc.input.parse({ workspaceId: "ws", path: "statement.pdf", position }));
+    expect((await open({ absolutePath: join(root, "statement.pdf") })).saved).toMatchObject({ position });
+    // By workspace path, as every other screen opens it, the answer is the same.
+    expect(await open({ path: "statement.pdf" })).toMatchObject({ path: "statement.pdf", revision: first.revision, saved: { position } });
+    // The calls above came within seconds of each other, so they shared one lookup of the workspace.
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses an absolute path outside the workspace, through a link or not", async () => {
+    const root = workspaceWithFixtures("statement.pdf");
+    const outside = workspaceWithFixtures("statement.pdf");
+    symlinkSync(join(outside, "statement.pdf"), join(root, "linked.pdf"));
+    const { open } = daemon(root);
+    await expect(open({ absolutePath: join(outside, "statement.pdf") })).rejects.toThrow(OUTSIDE);
+    await expect(open({ absolutePath: join(root, "linked.pdf") })).rejects.toThrow(OUTSIDE);
+    await expect(open({ absolutePath: `${root}/../${basename(outside)}/statement.pdf` })).rejects.toThrow(OUTSIDE);
+    await expect(open({ absolutePath: join(root, "missing.pdf") })).rejects.toThrow("File not found: missing.pdf");
+    expect(() => docOpenRpc.input.parse({ workspaceId: "ws" })).toThrow();
   });
 });

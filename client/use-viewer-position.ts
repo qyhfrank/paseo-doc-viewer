@@ -1,16 +1,19 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { viewerStateReadRpc, viewerStateWriteRpc } from "../shared/rpc";
+import { viewerStateWriteRpc } from "../shared/rpc";
 import type { ViewerPosition } from "../shared/viewer-state";
 
+const SAVED_WAIT_MS = 1500;
+
 // Mount once per document identity. Persistence is best-effort and never blocks reading.
-export function useViewerPosition(workspaceId: string, path: string) {
-  const read = useRpc(viewerStateReadRpc);
+// `known` is the position doc.open returned: undefined until a fresh answer has it. Without one in
+// time the document opens at its start and nothing is written over the position that was not read.
+export function useViewerPosition(workspaceId: string, path: string, known: { position: ViewerPosition } | null | undefined) {
   const write = useRpc(viewerStateWriteRpc);
-  const [saved, setSaved] = useState<{ position: ViewerPosition } | null | undefined>(undefined);
+  const [saved, setSaved] = useState(known);
   const pending = useRef<{ position: ViewerPosition | null } | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const writable = useRef(false);
+  const writable = useRef(known !== undefined);
   const writer = useRef(write);
   writer.current = write;
   const flush = useCallback(() => {
@@ -20,18 +23,17 @@ export function useViewerPosition(workspaceId: string, path: string) {
     pending.current = null;
     if (value) void writer.current({ workspaceId, path, ...value }).catch(() => {});
   }, [workspaceId, path]);
+  useEffect(() => flush, [flush]);
   useEffect(() => {
-    let active = true;
-    let settled = false;
-    const timeout = setTimeout(() => {
-      if (active && !settled) { settled = true; setSaved(null); }
-    }, 1500);
-    read({ workspaceId, path }).then(
-      ({ saved: value }) => { if (active && !settled) { settled = true; clearTimeout(timeout); writable.current = true; setSaved(value); } },
-      () => { if (active && !settled) { settled = true; clearTimeout(timeout); setSaved(null); } },
-    );
-    return () => { active = false; clearTimeout(timeout); flush(); };
-  }, [workspaceId, path, read, flush]);
+    if (saved !== undefined) return;
+    if (known !== undefined) {
+      writable.current = true;
+      setSaved(known);
+      return;
+    }
+    const timeout = setTimeout(() => setSaved(null), SAVED_WAIT_MS);
+    return () => clearTimeout(timeout);
+  }, [saved, known]);
 
   const save = useCallback((position: ViewerPosition | null) => {
     if (saved === undefined || !writable.current) return;

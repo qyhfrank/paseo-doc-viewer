@@ -7,7 +7,7 @@ import { viewerStateOpenedRpc, viewerStatePinRpc, viewerStateReadRpc, viewerStat
 import { openedMarks } from "./opened-marks";
 import { viewerMarksQueryKey } from "./queries";
 
-// Pins and the review mark for one document; positions keep their own read in useViewerPosition.
+// Pins and the review mark for one document; the reading position arrives with doc.open.
 export function useViewerMarks(workspaceId: string, path: string) {
   const read = useRpc(viewerStateReadRpc);
   const pin = useRpc(viewerStatePinRpc);
@@ -47,7 +47,7 @@ export function useViewerMarks(workspaceId: string, path: string) {
         merge({ review: answer.review });
         void queryClient.invalidateQueries({ queryKey: ["docs.recent", workspaceId] });
         if (revision !== null && answer.revision !== revision) {
-          void queryClient.invalidateQueries({ queryKey: ["doc.open", workspaceId, path] });
+          void queryClient.invalidateQueries({ queryKey: ["doc.open", workspaceId] });
           toast.error("The file changed while it was open. Check the latest version, then mark it reviewed.");
         }
       }, "Could not save the review mark"),

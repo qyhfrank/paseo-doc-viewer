@@ -7,7 +7,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import type { TurnDocsHost } from "./server/turn-docs";
 import { searchDocument, listRecent, openDocument, readBlocks, readMediaChunk, readPageText, readRows, readCell, renderPage, renderPdfFrame, renderThumbnail, scanIssues, renderReviewPage } from "./server/documents";
 import { searchGenerations } from "./server/search";
-import { workspacePath, workspaceRoot } from "./server/paths";
+import { cachedWorkspaceRoots, workspacePath, workspaceRoot } from "./server/paths";
 import { forgetScan, hasDocuments, scannedDocuments } from "./server/recent";
 import { createTurnDocs } from "./server/turn-docs";
 import { viewerSettings } from "./shared/settings";
@@ -20,6 +20,7 @@ const viewStore = new DocumentViewStore(stateDirectory());
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(viewerSettings);
+  const rootOf = cachedWorkspaceRoots();
   const turnDocs = createTurnDocs({
     scan: scannedDocuments,
     // An unreadable settings file keeps the default (on) rather than silently dropping cards.
@@ -36,87 +37,94 @@ export default function contribute(server: PluginServerContext) {
     server.on("agent.closed", ({ agent }) => turnDocs.forget(agent.id)),
     server.on("agent.archived", ({ agent }) => turnDocs.forget(agent.id)),
   ];
-  server.handle(docOpenRpc, async ({ workspaceId, path, password }, { paseo }) =>
-    openDocument({ root: await workspaceRoot(paseo, workspaceId), path, password }),
-  );
+  server.handle(docOpenRpc, async ({ workspaceId, password, ...file }, { paseo }) => {
+    const root = await rootOf(paseo, workspaceId);
+    const path = "path" in file ? file.path : await workspacePath(root, file.absolutePath);
+    const [opened, saved] = await Promise.all([
+      openDocument({ root, path, password }),
+      // Reading never waits on, or fails with, the saved position.
+      readViewerState(viewerStateStore, root, path).then((state) => state.saved, () => undefined),
+    ]);
+    return { ...opened, path, saved };
+  });
   server.handle(pdfPageRpc, async ({ workspaceId, path, password, ...request }, { paseo }) =>
-    renderPdfFrame({ root: await workspaceRoot(paseo, workspaceId), path, password }, request),
+    renderPdfFrame({ root: await rootOf(paseo, workspaceId), path, password }, request),
   );
   server.handle(docPageRpc, async ({ workspaceId, path, password, ...request }, { paseo }) =>
-    renderPage({ root: await workspaceRoot(paseo, workspaceId), path, password }, request),
+    renderPage({ root: await rootOf(paseo, workspaceId), path, password }, request),
   );
   server.handle(docThumbnailRpc, async ({ workspaceId, path, password, ...request }, { paseo }) =>
-    renderThumbnail({ root: await workspaceRoot(paseo, workspaceId), path, password }, request),
+    renderThumbnail({ root: await rootOf(paseo, workspaceId), path, password }, request),
   );
   server.handle(docTextRpc, async ({ workspaceId, path, password, ...request }, { paseo }) =>
-    readPageText({ root: await workspaceRoot(paseo, workspaceId), path, password }, request),
+    readPageText({ root: await rootOf(paseo, workspaceId), path, password }, request),
   );
   server.handle(docRowsRpc, async ({ workspaceId, path, ...request }, { paseo }) =>
-    readRows({ root: await workspaceRoot(paseo, workspaceId), path }, request),
+    readRows({ root: await rootOf(paseo, workspaceId), path }, request),
   );
   server.handle(docCellRpc, async ({ workspaceId, path, ...request }, { paseo }) =>
-    readCell({ root: await workspaceRoot(paseo, workspaceId), path }, request),
+    readCell({ root: await rootOf(paseo, workspaceId), path }, request),
   );
   server.handle(docIssuesRpc, async ({ workspaceId, path, cursor }, { paseo }) =>
-    scanIssues({ root: await workspaceRoot(paseo, workspaceId), path }, cursor),
+    scanIssues({ root: await rootOf(paseo, workspaceId), path }, cursor),
   );
   server.handle(docBlocksRpc, async ({ workspaceId, path, ...request }, { paseo }) =>
-    readBlocks({ root: await workspaceRoot(paseo, workspaceId), path }, request),
+    readBlocks({ root: await rootOf(paseo, workspaceId), path }, request),
   );
   server.handle(mediaChunkRpc, async ({ workspaceId, path, ...request }, { paseo }) =>
-    readMediaChunk({ root: await workspaceRoot(paseo, workspaceId), path }, request),
+    readMediaChunk({ root: await rootOf(paseo, workspaceId), path }, request),
   );
   server.handle(docsRecentRpc, async ({ workspaceId, since, ...request }, { paseo }) => {
-    const list = await listRecent(await workspaceRoot(paseo, workspaceId), request);
+    const list = await listRecent(await rootOf(paseo, workspaceId), request);
     return list.version === since ? { unchanged: true as const, version: list.version } : list;
   });
-  server.handle(docsVisitRpc, async ({ workspaceId }, { paseo }) => ({ since: await visitStore.visit(await workspaceRoot(paseo, workspaceId)) }));
-  server.handle(docsAnyRpc, async ({ workspaceId }, { paseo }) => ({ found: await hasDocuments(await workspaceRoot(paseo, workspaceId)) }));
+  server.handle(docsVisitRpc, async ({ workspaceId }, { paseo }) => ({ since: await visitStore.visit(await rootOf(paseo, workspaceId)) }));
+  server.handle(docsAnyRpc, async ({ workspaceId }, { paseo }) => ({ found: await hasDocuments(await rootOf(paseo, workspaceId)) }));
   server.handle(fileInfoRpc, async ({ workspaceId, path }, { paseo }) =>
-    fileInfo(await workspaceRoot(paseo, workspaceId), path),
+    fileInfo(await rootOf(paseo, workspaceId), path),
   );
   server.handle(fileChunkRpc, async ({ workspaceId, path, revision, offset, length }, { paseo }) =>
-    fileChunk(await workspaceRoot(paseo, workspaceId), path, revision, offset, length),
+    fileChunk(await rootOf(paseo, workspaceId), path, revision, offset, length),
   );
   server.handle(docLocateRpc, async ({ workspaceId, absolutePath }, { paseo }) =>
-    ({ path: await workspacePath(await workspaceRoot(paseo, workspaceId), absolutePath) }),
+    ({ path: await workspacePath(await rootOf(paseo, workspaceId), absolutePath) }),
   );
   server.handle(docSearchRpc, async ({ workspaceId, path, password, query, cursor, searchId }, { paseo }) =>
-    searchDocument({ root: await workspaceRoot(paseo, workspaceId), path, password }, query, cursor, undefined,
+    searchDocument({ root: await rootOf(paseo, workspaceId), path, password }, query, cursor, undefined,
       searchId && searchGenerations.begin(searchId.session, searchId.generation)),
   );
   server.handle(viewerStateReadRpc, async ({ workspaceId, path }, { paseo }) =>
-    readViewerState(viewerStateStore, await workspaceRoot(paseo, workspaceId), path),
+    readViewerState(viewerStateStore, await rootOf(paseo, workspaceId), path),
   );
   server.handle(viewerStateWriteRpc, async ({ workspaceId, path, position }, { paseo }) => {
-    const key = await viewerStateStore.key(await workspaceRoot(paseo, workspaceId), path);
+    const key = await viewerStateStore.key(await rootOf(paseo, workspaceId), path);
     await viewerStateStore.write(key, position);
     return { saved: true };
   });
   server.handle(viewerStatePinRpc, async ({ workspaceId, path, index, pin }, { paseo }) =>
-    setPin(viewerStateStore, await workspaceRoot(paseo, workspaceId), path, index, pin),
+    setPin(viewerStateStore, await rootOf(paseo, workspaceId), path, index, pin),
   );
   server.handle(viewerStateReviewRpc, async ({ workspaceId, path, revision }, { paseo }) => {
-    const root = await workspaceRoot(paseo, workspaceId);
+    const root = await rootOf(paseo, workspaceId);
     const answer = await markReviewed(viewerStateStore, root, path, revision);
     forgetScan(root);
     return answer;
   });
   server.handle(viewerStateOpenedRpc, async ({ workspaceId, path, revision }, { paseo }) => {
-    const root = await workspaceRoot(paseo, workspaceId);
+    const root = await rootOf(paseo, workspaceId);
     const marked = await markOpened(viewerStateStore, root, path, revision);
     if (marked) forgetScan(root);
     return { marked };
   });
   server.handle(viewerStateOpenedRevisionsRpc, async ({ workspaceId, paths }, { paseo }) =>
-    ({ opened: await openedRevisions(viewerStateStore, await workspaceRoot(paseo, workspaceId), paths) }),
+    ({ opened: await openedRevisions(viewerStateStore, await rootOf(paseo, workspaceId), paths) }),
   );
   server.handle(tipsReadRpc, () => tipsStore.read());
   server.handle(tipsDismissRpc, () => tipsStore.dismiss());
   server.handle(documentsViewReadRpc, () => viewStore.read());
   server.handle(documentsViewWriteRpc, ({ layout, view }) => viewStore.write(layout, view));
   server.handle(reviewPageImageRpc, async ({ workspaceId, path, password, ...request }, { paseo }) =>
-    renderReviewPage({ root: await workspaceRoot(paseo, workspaceId), path, password }, request),
+    renderReviewPage({ root: await rootOf(paseo, workspaceId), path, password }, request),
   );
   return () => {
     for (const stop of unsubscribe) stop();

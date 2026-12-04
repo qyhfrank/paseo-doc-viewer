@@ -424,32 +424,38 @@ try {
   await nextFrame();
   await expect(page.getByRole("link", { name: "Save original file", exact: true })).toHaveCount(0);
   await page.unroute("**/rpc", holdChunk);
-  // A slow position read does not hold up reading: the viewer opens when its own wait for the read
-  // ends. The reads are held until the reader has turned the page.
-  let holdingReads = true;
-  const heldReads = [];
-  const holdReads = async (route) => {
-    if (holdingReads && route.request().postDataJSON().method === "viewer-state.read") heldReads.push(route);
+  // The saved position arrives with doc.open. A document shown from an earlier open does not wait for
+  // a slow one: the viewer opens at the start when its own wait ends. The opens are held until the
+  // reader has turned the page.
+  await page.getByRole("button", { name: "statement.pdf", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Next page", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "invoices.xlsx", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Invoices", exact: true })).toBeVisible();
+  let holdingOpens = true;
+  const heldOpens = [];
+  const holdOpens = async (route) => {
+    const call = route.request().postDataJSON();
+    if (holdingOpens && call.method === "doc.open" && call.input.path === "statement.pdf") heldOpens.push(route);
     else await route.continue().catch(() => {});
   };
-  await page.route("**/rpc", holdReads);
-  const sinceSlowRead = await rpcCallCount();
+  await page.route("**/rpc", holdOpens);
+  const sinceSlowOpen = await rpcCallCount();
   await page.getByRole("button", { name: "statement.pdf", exact: true }).click();
   await page.getByRole("button", { name: "Next page", exact: true }).click();
   await expect(pageField(page)).toHaveValue("2");
-  holdingReads = false;
-  for (const route of heldReads.splice(0)) await route.continue().catch(() => {});
-  await rpcAnswered(sinceSlowRead, "viewer-state.read", { path: "statement.pdf" });
+  holdingOpens = false;
+  for (const route of heldOpens.splice(0)) await route.continue().catch(() => {});
+  await rpcAnswered(sinceSlowOpen, "doc.open", { path: "statement.pdf" });
   await nextFrame();
   await expect(pageField(page)).toHaveValue("2");
-  // After the read timed out, a late answer must not enable writes over unread history. Closing
-  // saves a pending position at once, so a save the late answer had enabled would be sent there.
+  // After the wait ran out, a late answer must not enable writes over a position that was not read.
+  // Closing saves a pending position at once, so a save the late answer had enabled would be sent there.
   await page.getByRole("button", { name: "Next page", exact: true }).click();
   await expect(pageField(page)).toHaveValue("3");
   await page.getByRole("button", { name: "Close viewer", exact: true }).click();
-  expect(await rpcCallsFrom(sinceSlowRead, "viewer-state.write")).toEqual([]);
+  expect(await rpcCallsFrom(sinceSlowOpen, "viewer-state.write", { path: "statement.pdf" })).toEqual([]);
   await page.getByRole("button", { name: "Reopen viewer", exact: true }).click();
-  await page.unroute("**/rpc", holdReads);
+  await page.unroute("**/rpc", holdOpens);
   const thumbnails = { requested: [], inFlight: 0, maxInFlight: 0 };
   const isThumbnail = (request) => request.url().endsWith("/rpc") && request.postDataJSON()?.method === "doc.thumbnail";
   page.on("request", (request) => { if (!isThumbnail(request)) return; thumbnails.requested.push(request.postDataJSON().input.index); thumbnails.maxInFlight = Math.max(thumbnails.maxInFlight, ++thumbnails.inFlight); });
@@ -1559,6 +1565,11 @@ try {
     await filePanel(join(root, "statement.pdf"), query);
     await expect(pageField(page)).toBeVisible();
     await expect(page.locator("main img").first()).toBeVisible();
+    // The tab's absolute path goes to doc.open itself, so the first page image is two calls away.
+    const tabCalls = await page.evaluate(() => window.__rpcCalls.map((call) => [call.method, typeof call.input.absolutePath]));
+    expect(tabCalls.filter(([method]) => method === "doc.locate")).toEqual([]);
+    expect(tabCalls.find(([method]) => method === "doc.open")).toEqual(["doc.open", "string"]);
+    expect(tabCalls.findIndex(([method]) => method === "pdf.page")).toBeGreaterThan(tabCalls.findIndex(([method]) => method === "doc.open"));
     expect(await page.evaluate(() => document.querySelector("main").scrollWidth)).toBe(width);
     await page.screenshot({ path: `${shots}/harness-file-panel-pdf-${width}.png` });
     await filePanel(join(root, "contract.docx"), query);
@@ -1741,5 +1752,5 @@ try {
   await expect(attachBox).toHaveAttribute("aria-disabled", "true");
   await expect(attachBox).toHaveAttribute("aria-checked", "false");
   expect(failures).toEqual([]);
-  console.log("Browser checks passed: continuous PDF column (height final before page images, page field and Add note follow scrolling), persisted page/zoom/sheet, Ctrl+wheel pinch zoom with plain wheel scrolling, reset, scoped find shortcut, PDF/Word/grid find navigation, Word table fills its card, cell inspector, record cards, bounded issue check, original-file download bytes, WAV decoding/playback, WebM audio-track playback, visible media/animation/download loading with cancel and navigation, stale-query/cancel/slow-position races, PDF page map (visible-first, at most two thumbnail requests, current page marked, open page, close stops requests), page pins (label, revisit after reopen, may need checking after rewrite, confirm, remove), review marks (explicit only, one button name in both states, Documents status, Needs review and New filters, rewrite race), Documents times read again on focus, New cleared by opening until the file changes, first-run tips (Next, Skip, Done, kept dismissed after reload, reopen, phone fit), review notes (collect, edit, preview, copy, busy preselected agent, stale, send, empty editor moved off a removed slide or page, attach cleared when stale), phone toolbar fit, JSON Lines (named columns, full value and copy, record JSON, invalid-line issues, find), turn card settings link (desktop, 390 px fit, fallback hint), turn card thumbnails, Opened pill and document stepper (desktop, phone row, per-document reset), turn card folder rows (collapsed checkout and new folder, Show and Hide under one name with aria-expanded, thumbnails and stepper only once shown, phone fit), kind colors and their setting, filter chip icons (status and type glyphs, hidden from screen readers, phone scroll, sidebar fit), view switch (beside search, kept per layout class, last press wins over a late answer, phone fit), Details (columns, phone rows), Previews (tiles with page count, rows for other kinds, sidebar rows, phone columns), Tree (folders first, counts, folder chains that stay open when a file splits them, tree items with levels, toggle, Space on rows, Expand all and Collapse all, search opens matches, folder siblings for the stepper, PDFs read in Documents with the stepper and in sidebar width, kept per layout class, sidebar row, phone fit), empty Documents saying what the scan did not reach, every kind read in Documents (sidebar fit, Previous and Next across kinds, Open full view with folder siblings, Back keeps search, type filter, New and Needs review, collapsed headings and scroll), first-open chooser (wide only, 320 pt fit, saved, asked once), open routing (phones full screen, Side by side in the explorer, Auto from 1,100 pt), one toolbar row at 320 pt, Paseo 0.13.0 file panel (PDF and Word by absolute path at phone and 320 pt widths, no chooser or Documents header, outside the workspace, file change notifications, deletion and recovery, symlink retargeting, draft preservation, watcher cleanup, light theme, no whole-file reads or tab writes).");
+  console.log("Browser checks passed: continuous PDF column (height final before page images, page field and Add note follow scrolling), persisted page/zoom/sheet, Ctrl+wheel pinch zoom with plain wheel scrolling, reset, scoped find shortcut, PDF/Word/grid find navigation, Word table fills its card, cell inspector, record cards, bounded issue check, original-file download bytes, WAV decoding/playback, WebM audio-track playback, visible media/animation/download loading with cancel and navigation, stale-query/cancel/slow-position races, PDF page map (visible-first, at most two thumbnail requests, current page marked, open page, close stops requests), page pins (label, revisit after reopen, may need checking after rewrite, confirm, remove), review marks (explicit only, one button name in both states, Documents status, Needs review and New filters, rewrite race), Documents times read again on focus, New cleared by opening until the file changes, first-run tips (Next, Skip, Done, kept dismissed after reload, reopen, phone fit), review notes (collect, edit, preview, copy, busy preselected agent, stale, send, empty editor moved off a removed slide or page, attach cleared when stale), phone toolbar fit, JSON Lines (named columns, full value and copy, record JSON, invalid-line issues, find), turn card settings link (desktop, 390 px fit, fallback hint), turn card thumbnails, Opened pill and document stepper (desktop, phone row, per-document reset), turn card folder rows (collapsed checkout and new folder, Show and Hide under one name with aria-expanded, thumbnails and stepper only once shown, phone fit), kind colors and their setting, filter chip icons (status and type glyphs, hidden from screen readers, phone scroll, sidebar fit), view switch (beside search, kept per layout class, last press wins over a late answer, phone fit), Details (columns, phone rows), Previews (tiles with page count, rows for other kinds, sidebar rows, phone columns), Tree (folders first, counts, folder chains that stay open when a file splits them, tree items with levels, toggle, Space on rows, Expand all and Collapse all, search opens matches, folder siblings for the stepper, PDFs read in Documents with the stepper and in sidebar width, kept per layout class, sidebar row, phone fit), empty Documents saying what the scan did not reach, every kind read in Documents (sidebar fit, Previous and Next across kinds, Open full view with folder siblings, Back keeps search, type filter, New and Needs review, collapsed headings and scroll), first-open chooser (wide only, 320 pt fit, saved, asked once), open routing (phones full screen, Side by side in the explorer, Auto from 1,100 pt), one toolbar row at 320 pt, Paseo 0.13.0 file panel (PDF and Word by absolute path at phone and 320 pt widths, first PDF page two calls away without doc.locate, no chooser or Documents header, outside the workspace, file change notifications, deletion and recovery, symlink retargeting, draft preservation, watcher cleanup, light theme, no whole-file reads or tab writes).");
 } catch (error) { await saveFailure(); throw timedOut ? new Error(overLimit, { cause: error }) : error; } finally { await cleanUp(); }

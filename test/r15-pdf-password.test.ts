@@ -11,6 +11,14 @@ import { describeError } from "../client/format";
 import { passwordPrompt } from "../client/password";
 import { inkRatio, pdfPage, workspaceWithFixtures } from "./helpers";
 
+// The handlers read saved viewer state: keep it out of the user's own state folder.
+vi.hoisted(() => {
+  const { mkdtempSync } = require("node:fs") as typeof import("node:fs");
+  const { tmpdir } = require("node:os") as typeof import("node:os");
+  const { join } = require("node:path") as typeof import("node:path");
+  process.env.PASEO_DOC_VIEWER_STATE_DIR = mkdtempSync(join(tmpdir(), "viewer-state-"));
+});
+
 const PASSWORD = "secret";
 const WRONG = "hunter2-wrong";
 const failure = (run: () => Promise<unknown>) => run().then(() => null, (error: unknown) => error as Error);
