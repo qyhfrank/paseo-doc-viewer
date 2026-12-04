@@ -10,6 +10,7 @@ import { docOpenRpc, type DocOpenOutput } from "../shared/rpc";
 import { BlocksViewer } from "./blocks-viewer";
 import { originalReachable } from "./format";
 import { PageViewer } from "./page-viewer";
+import { PdfReader } from "./pdf-reader";
 import { passwordPrompt } from "./password";
 import { PasswordPrompt } from "./password-prompt";
 import { documentQueryOptions } from "./queries";
@@ -144,7 +145,7 @@ function ViewerContent({
   const key = `${workspaceId}\0${path}`;
   switch (document.kind) {
     case "pdf":
-      return <PageViewer key={key} {...common} {...remembered} kind="pdf" count={document.pageCount} password={password} searchMatches={searchMatches} pageMap={pageMap} onActivePage={onActivePage} />;
+      return <PdfReader key={key} {...common} {...remembered} count={document.pageCount} pageSizes={document.pageSizes} password={password} searchMatches={searchMatches} pageMap={pageMap} onActivePage={onActivePage} />;
     case "pptx":
       return <PageViewer key={key} {...common} {...remembered} kind="pptx" count={document.slideCount} onActivePage={onActivePage} />;
     case "image-raster":

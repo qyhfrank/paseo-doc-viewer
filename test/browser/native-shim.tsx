@@ -62,16 +62,24 @@ export const Pressable = ({ children, style, accessibilityLabel, accessibilityRo
     onKeyDown={(event) => { if (!disabled && (event.key === "Enter" || (event.key === " " && domRole === "button"))) { event.preventDefault(); onPress?.(); } onKeyDown?.(event); }}
     style={{ cursor: "pointer", boxSizing: "border-box", display: "flex", flexDirection: "column", flexShrink: 0, minWidth: 0, ...css(typeof style === "function" ? style({ pressed: false, hovered: false }) : style) }}>{children}</div>;
 };
-export const ScrollView = forwardRef<any, any>(function ScrollView({ children, style, contentContainerStyle, onLayout, onScroll, horizontal }: any, ref) {
+export const ScrollView = forwardRef<any, any>(function ScrollView({ children, style, contentContainerStyle, onLayout, onScroll, onContentSizeChange, horizontal }: any, ref) {
   useEffect(() => { onLayout?.({ nativeEvent: { layout: { width: FRAME_WIDTH, height: 540, x: 0, y: 0 } } }); }, [onLayout]);
+  const content = useRef<HTMLDivElement>(null);
+  const sized = useRef(onContentSizeChange);
+  sized.current = onContentSizeChange;
+  useEffect(() => {
+    const observer = new ResizeObserver(([entry]) => sized.current?.(entry.contentRect.width, entry.target.scrollHeight));
+    observer.observe(content.current!);
+    return () => observer.disconnect();
+  }, []);
   // React Native's scrollTo takes { x, y }; the DOM method takes { left, top }.
   return <div ref={(value) => { if (value) (value as any).scrollTo = ({ x, y }: { x?: number; y?: number }) => { if (y !== undefined) value.scrollTop = y; if (x !== undefined) value.scrollLeft = x; }; if (typeof ref === "function") ref(value); else if (ref) ref.current = value; }}
-    style={{ overflow: "auto", ...css(style) }} onScroll={onScroll ? (event) => onScroll({ nativeEvent: { contentOffset: { x: event.currentTarget.scrollLeft, y: event.currentTarget.scrollTop } } }) : undefined}><div style={{ ...(horizontal ? { display: "flex", flexDirection: "row", width: "max-content" } : {}), ...css(contentContainerStyle) }}>{children}</div></div>;
+    style={{ overflow: "auto", ...css(style) }} onScroll={onScroll ? (event) => onScroll({ nativeEvent: { contentOffset: { x: event.currentTarget.scrollLeft, y: event.currentTarget.scrollTop } } }) : undefined}><div ref={content} style={{ ...(horizontal ? { display: "flex", flexDirection: "row", width: "max-content" } : {}), ...css(contentContainerStyle) }}>{children}</div></div>;
 });
 export const TextInput = ({ value, onChangeText, onSubmitEditing, accessibilityLabel, style, placeholder, maxLength, autoFocus, multiline }: any) => multiline
   ? <textarea autoFocus={autoFocus} value={value} onChange={(event) => onChangeText(event.target.value)} aria-label={accessibilityLabel} style={css(style)} placeholder={placeholder} maxLength={maxLength} />
   : <input autoFocus={autoFocus} value={value} onChange={(event) => onChangeText(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") onSubmitEditing?.(); }} aria-label={accessibilityLabel} style={css(style)} placeholder={placeholder} maxLength={maxLength} />;
-export const Image = ({ source, style, accessibilityLabel, resizeMode }: any) => <img src={source.uri} style={{ objectFit: resizeMode === "contain" ? "contain" : undefined, ...css(style) }} alt={accessibilityLabel} />;
+export const Image = ({ source, style, accessibilityLabel, resizeMode, onLoad, onError }: any) => <img src={source.uri} style={{ objectFit: resizeMode === "contain" ? "contain" : undefined, ...css(style) }} alt={accessibilityLabel} onLoad={onLoad} onError={onError} />;
 export const ActivityIndicator = ({ accessibilityLabel = "Loading" }: any) => <span aria-label={accessibilityLabel}>…</span>;
 // A sticky header is position: sticky, as in React Native Web.
 export const FlatList = ({ data, renderItem, keyExtractor, ListHeaderComponent, ListFooterComponent, contentContainerStyle, stickyHeaderIndices, role, accessibilityLabel }: any) => <div role={role} aria-label={accessibilityLabel} style={{ overflow: "auto", ...css(contentContainerStyle) }}>

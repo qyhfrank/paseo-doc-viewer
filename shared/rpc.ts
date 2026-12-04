@@ -82,13 +82,6 @@ export const docPageRpc = defineRpc({
   }),
   output: z.discriminatedUnion("kind", [
     z.object({
-      kind: z.literal("pdf"),
-      revision,
-      index: z.number().int().nonnegative(),
-      pageCount: z.number().int().nonnegative(),
-      image: encodedImage,
-    }),
-    z.object({
       kind: z.literal("pptx"),
       revision,
       index: z.number().int().nonnegative(),

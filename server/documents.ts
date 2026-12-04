@@ -253,15 +253,6 @@ function imageHandler(kind: "image-raster" | "image-decoded", family: ImageFamil
 const HANDLERS: { readonly [K in DocumentKind]: KindHandler } = {
   pdf: {
     open: async (file) => ({ kind: "pdf", revision: file.revision, ...(await heavy((signal) => openPdf(file, signal))) }),
-    // The page-at-a-time viewer still reads PDFs through doc.page, as PNG in JSON.
-    page: async (file, { index, maxWidth }) => {
-      const fit = fitFor(maxWidth);
-      const { pageCount, image } = await heavyCached(file, `page-image\0${index}\0${fit.maxWidth}`, async (signal) => {
-        const { pageCount, page } = await renderPdfPage(file, index, fit, signal, { format: "png" });
-        return { pageCount, image: pageImage(page) };
-      });
-      return { kind: "pdf", revision: file.revision, index, pageCount, image };
-    },
     thumbnail: async (file, request) => {
       const { index, width, keepOpen } = request;
       const edge = Math.min(width, THUMBNAIL_MAX_WIDTH_PX);

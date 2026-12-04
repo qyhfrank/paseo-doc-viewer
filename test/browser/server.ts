@@ -102,8 +102,10 @@ const server = createServer(async (request, response) => {
     let body = ""; for await (const part of request) body += part;
     const { method, input } = JSON.parse(body);
     const contract = contracts.find((rpc) => rpc.name === method)!;
-    const output = await handlers.get(method)!(contract.input.parse(input), { paseo });
-    response.setHeader("Content-Type", "application/json"); response.end(JSON.stringify(contract.output.parse(output)));
+    const output = contract.output.parse(await handlers.get(method)!(contract.input.parse(input), { paseo }));
+    // Like Paseo, a handler that returns bytes answers with a binary frame instead of JSON.
+    if (output instanceof Uint8Array) { response.setHeader("Content-Type", "application/octet-stream"); response.end(output); return; }
+    response.setHeader("Content-Type", "application/json"); response.end(JSON.stringify(output));
   } catch (error) { response.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) })); }
 });
 server.listen(0, "127.0.0.1", () => process.stdout.write(JSON.stringify({ ...(server.address() as object), root }) + "\n"));

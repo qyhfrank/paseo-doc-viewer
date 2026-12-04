@@ -15,6 +15,7 @@ export async function recordCall<T>(method: string, input: unknown, run: () => P
 export function callRpc(contract: { name: string }, input: unknown): Promise<unknown> {
   return recordCall(contract.name, input, async () => {
     const response = await fetch("/rpc", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ method: contract.name, input }) });
+    if (response.headers.get("Content-Type") === "application/octet-stream") return new Uint8Array(await response.arrayBuffer());
     const value: any = await response.json();
     if (value.error) throw new Error(value.error);
     return value;

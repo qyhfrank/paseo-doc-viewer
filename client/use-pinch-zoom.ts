@@ -45,12 +45,13 @@ const distance = (a: NativeTouchEvent, b: NativeTouchEvent) => Math.hypot(a.page
 const near = (a: Point, b: Point, slop: number) => Math.abs(a.x - b.x) <= slop && Math.abs(a.y - b.y) <= slop;
 const touchPoint = (touch: NativeTouchEvent): Point => ({ x: touch.pageX, y: touch.pageY });
 
-function scrollSoon(scroll: () => void) {
+export function scrollSoon(scroll: () => void) {
   scroll();
   requestAnimationFrame(scroll);
 }
 
-export function usePinchZoom(zoom: number, setZoom: (zoom: number) => void, enabled: boolean, gutter: number) {
+// `setZoom` also gets the vertical offset the zoom will scroll to, when it moves it.
+export function usePinchZoom(zoom: number, setZoom: (zoom: number, scrollY?: number) => void, enabled: boolean, gutter: number) {
   const [live, setLive] = useState<Live | null>(null);
   const frame = useRef<View>(null);
   const outer = useRef<ScrollView>(null);
@@ -92,7 +93,7 @@ export function usePinchZoom(zoom: number, setZoom: (zoom: number) => void, enab
     pendingTimer.current = setTimeout(() => {
       pending.current = {};
     }, PENDING_SCROLL_MS);
-    setZoom(next);
+    setZoom(next, pending.current.y);
   };
 
   const claimFor = (event: GestureResponderEvent) => responderClaim({ touches: event.nativeEvent.touches.length, zoom, pinchable });
@@ -287,5 +288,6 @@ export function usePinchZoom(zoom: number, setZoom: (zoom: number) => void, enab
       : undefined,
   };
 
-  return { zoomTo: (next: number) => commit(next, null), frameProps, outerProps, panProps, bodyProps };
+  // Without an anchor the zoom keeps the vertical scroll offset and returns to the left edge.
+  return { zoomTo: (next: number, anchor: Point | null = null) => commit(next, anchor), frameProps, outerProps, panProps, bodyProps };
 }

@@ -21,7 +21,7 @@ const ascii = (offset: number, text: string): MagicSignature => ({
 const zip: MagicSignature = { offset: 0, bytes: [0x50, 0x4b, 0x03, 0x04] };
 
 export const KIND_REGISTRY: { readonly [K in DocumentKind]: KindSpec } = {
-  pdf: { extensions: ["pdf"], magic: [ascii(0, "%PDF-")], rpcs: ["doc.page", "pdf.page", "doc.thumbnail", "doc.text"] },
+  pdf: { extensions: ["pdf"], magic: [ascii(0, "%PDF-")], rpcs: ["pdf.page", "doc.thumbnail", "doc.text"] },
   docx: { extensions: ["docx"], magic: [zip], rpcs: ["doc.blocks"] },
   xlsx: { extensions: ["xlsx"], magic: [zip], rpcs: ["doc.rows", "doc.cell"] },
   csv: { extensions: ["csv", "tsv"], magic: "text", rpcs: ["doc.rows", "doc.cell"] },

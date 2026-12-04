@@ -1,7 +1,7 @@
 import zlib from "node:zlib";
 import { PDFDocument, StandardFonts, concatTransformationMatrix, degrees, drawObject, popGraphicsState, pushGraphicsState, rgb } from "pdf-lib";
 import { describe, expect, it } from "vitest";
-import { openDocument, renderPdfFrame, renderReviewPage, renderThumbnail } from "../server/documents";
+import { openDocument, renderPage, renderPdfFrame, renderReviewPage, renderThumbnail } from "../server/documents";
 import { createPageEncoder } from "../server/page-encode";
 import { pdfium, pdfiumStats } from "../server/pdfium";
 import { ERROR_MESSAGES } from "../shared/errors";
@@ -108,6 +108,12 @@ describe("PDF pages", () => {
     expect(await renderPdfFrame({ root, path: "mixed.pdf" }, { index: 0, maxWidth: 640 })).toBe(first);
     expect(await renderPdfFrame({ root, path: "mixed.pdf" }, { index: 0, maxWidth: 640, prefetch: true })).toBe(first);
     await expect(renderPdfFrame({ root, path: "mixed.pdf" }, { index: 6 })).rejects.toThrow(ERROR_MESSAGES.outOfRange("Page", 6, 6));
+  });
+
+  it("serves PDFs through pdf.page only", async () => {
+    const root = workspace({ "mixed.pdf": await makePdf(), "pixel.png": createPageEncoder(zlib).png(new Uint8Array(4).fill(255), 1, 1) });
+    await expect(renderPage({ root, path: "mixed.pdf" }, { index: 0 })).rejects.toThrow(ERROR_MESSAGES.unavailable("doc.page", "pdf"));
+    await expect(renderPdfFrame({ root, path: "pixel.png" }, { index: 0 })).rejects.toThrow(ERROR_MESSAGES.unavailable("pdf.page", "image-raster"));
   });
 
   it("renders a prefetched page on the background worker and hands it to the next request", async () => {
