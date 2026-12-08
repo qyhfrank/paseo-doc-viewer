@@ -36,7 +36,7 @@ describe("IndexedDB review persistence", () => {
     const secondKey = pageImageKey(second);
     const secondImage = { ...image, data: "AAAB" };
     const draft = { notes: [note, second], images: { [imageKey]: image, [secondKey]: secondImage } };
-    const { images: _frozen, ...attempt } = prepareReviewSend("agent", draft, formatReview(draft, () => "r1"));
+    const { images: _frozen, ...attempt } = prepareReviewSend("agent", formatReview(draft, () => "r1"));
     const missingFrozen = `\0${attempt.messageId}\0${0}`;
     const keptFrozen = `\0${attempt.messageId}\0${1}`;
     await storage.putImage(scope, imageKey, image);
@@ -143,9 +143,8 @@ describe("IndexedDB review persistence", () => {
     const drafts = createReviewDrafts({ persistence: storage });
     const sent = drafts.addNote(scope, note)!;
     drafts.attachImage(scope, imageKey, image);
-    const firstDraft = drafts.get(scope);
-    const original = formatReview(firstDraft, () => "r1", () => "Original pin");
-    const attempt = prepareReviewSend("agent", firstDraft, original);
+    const original = formatReview(drafts.get(scope), () => "r1", () => "Original pin");
+    const attempt = prepareReviewSend("agent", original);
     await drafts.setSendAttempt(scope, attempt);
 
     const deliveries = new Map<string, string>();

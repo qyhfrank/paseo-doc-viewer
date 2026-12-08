@@ -1,6 +1,6 @@
 import { revisionModifiedAt, revisionSize } from "../shared/revision";
 import { quotedLine, safeIndentedText } from "../shared/safe-text";
-import { noteLocation, pageImageKey, reviewUnit, type ReviewDraft, type ReviewNote } from "./review-draft";
+import { noteLocation, pageImageKey, reviewUnit, type PageImage, type ReviewDraft, type ReviewNote, type SendAttempt } from "./review-draft";
 
 export type RevisionStatus = "current" | "older" | "unknown";
 
@@ -8,6 +8,8 @@ export interface ReviewMessage {
   readonly text: string;
   readonly images: readonly { data: string; mimeType: string }[];
 }
+
+export type ReviewPreview = Pick<SendAttempt, "text" | "images" | "pageKeys" | "noteIds" | "noteTexts">;
 
 const INTRO =
   "Review notes from the document viewer. Each file name is quoted as a JSON string and gives the modified time and size of the version I was viewing, then my notes by page (numbered from 1).";
@@ -55,21 +57,25 @@ function groupNotes(notes: readonly ReviewNote[], currentRevision: (path: string
     .sort((a, b) => pathOrder.get(a.path)! - pathOrder.get(b.path)! || Number(a.older) - Number(b.older));
 }
 
-export function formatReview(draft: ReviewDraft, currentRevision: (path: string) => string | undefined, pinLabel: PinLabel = () => undefined): ReviewMessage {
+export function formatReview(draft: ReviewDraft, currentRevision: (path: string) => string | undefined, pinLabel: PinLabel = () => undefined): ReviewPreview {
   const imageNumbers = new Map<string, number>();
-  const images: { data: string; mimeType: string }[] = [];
+  const images: PageImage[] = [];
   const imageLines: string[] = [];
+  const noteIds: string[] = [];
+  const noteTexts: string[] = [];
   const sections = groupNotes(draft.notes, currentRevision).map((group) => {
     const version = versionLabel(group.revision);
     const heading = `${quotedLine(group.path)}${group.older ? ", older version" : ""}${version ? ` (${version})` : ""}`;
     const lines = group.notes.map((note) => {
+      noteIds.push(note.id);
+      noteTexts.push(note.text);
       const key = pageImageKey(note);
       const image = reviewUnit(note) === "page" ? draft.images[key] : undefined;
       let marker = "";
       if (image) {
         if (!imageNumbers.has(key)) {
           imageNumbers.set(key, images.length + 1);
-          images.push({ data: image.data, mimeType: image.mimeType });
+          images.push(image);
           const version = versionLabel(note.revision);
           imageLines.push(`${images.length}. ${quotedLine(note.path)} page ${note.page + 1}${version ? ` (${version})` : ""}`);
         }
@@ -85,5 +91,5 @@ export function formatReview(draft: ReviewDraft, currentRevision: (path: string)
   const intro = draft.notes.some((note) => reviewUnit(note) === "slide") ? INTRO.replace("by page", "by page or slide") : INTRO;
   const parts = [intro, ...sections];
   if (imageLines.length > 0) parts.push(["Attached images:", ...imageLines].join("\n"));
-  return { text: parts.join("\n\n"), images };
+  return { text: parts.join("\n\n"), images, pageKeys: [...imageNumbers.keys()], noteIds, noteTexts };
 }

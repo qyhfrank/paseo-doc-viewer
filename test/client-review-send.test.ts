@@ -118,10 +118,34 @@ describe("send review", () => {
   });
 });
 
-describe("retry identity", () => {
+describe("submit review", () => {
   const note = { id: "note-1", path: "report.pdf", revision: "r1", page: 0, text: "Check legend" };
   const image = { mimeType: "image/png" as const, data: "AAAA", width: 4, height: 4 };
   const key = pageImageKey(note);
+
+  it("keeps a note and its image added after the preview was formatted", async () => {
+    const drafts = createReviewDrafts({ persistence: null });
+    const scope = reviewScope("host", "ws");
+    const included = drafts.addNote(scope, note)!;
+    drafts.attachImage(scope, key, image);
+    const preview = formatReview(drafts.get(scope), () => "r1");
+
+    const later = drafts.addNote(scope, { ...note, page: 1, text: "Check the scale" })!;
+    const laterKey = pageImageKey(later);
+    const laterImage = { ...image, data: "AAAB" };
+    drafts.attachImage(scope, laterKey, laterImage);
+    const setSendAttempt = vi.spyOn(drafts, "setSendAttempt");
+    const { agents, send } = fakeAgents(agent("a"));
+
+    await expect(submitReview(drafts, scope, agents, "a", preview)).resolves.toEqual({ status: "sent" });
+    expect(send).toHaveBeenCalledExactlyOnceWith(preview.text, {
+      messageId: expect.any(String), activeTurnBehavior: "steer", images: [{ data: image.data, mimeType: image.mimeType }],
+    });
+    expect(drafts.get(scope)).toEqual({ notes: [later], images: { [laterKey]: laterImage } });
+    expect(setSendAttempt).toHaveBeenCalledWith(scope, expect.objectContaining({
+      noteIds: [included.id], noteTexts: [included.text], pageKeys: [key], images: [image],
+    }));
+  });
 
   it.each([
     ["after an error", "busy"],
@@ -153,7 +177,9 @@ describe("retry identity", () => {
     await expect(submitReview(first, scope, agents, "a", original)).rejects.toThrow("Lost ACK");
     const attempt = first.view(scope).sendAttempt!;
     expect(attempt.messageId).toMatch(/^review-[0-9a-f]{24}$/);
-    expect(send).toHaveBeenCalledWith(original.text, { messageId: attempt.messageId, activeTurnBehavior: "steer", images: original.images });
+    expect(send).toHaveBeenCalledWith(original.text, {
+      messageId: attempt.messageId, activeTurnBehavior: "steer", images: [{ data: image.data, mimeType: image.mimeType }],
+    });
     const retrying = when === "after a reload" ? createReviewDrafts({ persistence: openReviewPersistence() }) : first;
     await vi.waitFor(() => expect(retrying.hydrated(scope)).toBe(true));
     const restored = retrying.view(scope).restoredSend;

@@ -1,5 +1,5 @@
-import { randomHex, type ReviewDraft, type ReviewDrafts, type SendAttempt } from "./review-draft";
-import type { ReviewMessage } from "./review-message";
+import { randomHex, type ReviewDrafts, type SendAttempt } from "./review-draft";
+import type { ReviewMessage, ReviewPreview } from "./review-message";
 
 export interface RecipientAgent {
   readonly id: string;
@@ -77,20 +77,10 @@ export function selectedRecipientId(recipients: readonly ReviewRecipient[], pick
   return defaultRecipient(recipients)?.id ?? null;
 }
 
-const sameImage = (a: ReviewMessage["images"][number], b: ReviewMessage["images"][number]) => a.mimeType === b.mimeType && a.data === b.data;
-
-export function prepareReviewSend(agentId: string, draft: ReviewDraft, message: ReviewMessage): SendAttempt {
-  const remaining = new Map(Object.entries(draft.images));
-  const pageKeys = message.images.map((image) => {
-    const page = [...remaining].find(([, candidate]) => sameImage(candidate, image));
-    if (!page) throw new Error("Review message contains an image outside the draft");
-    remaining.delete(page[0]);
-    return page[0];
-  });
+export function prepareReviewSend(agentId: string, preview: ReviewPreview): SendAttempt {
   return {
+    ...preview,
     messageId: `review-${randomHex(12)}`, agentId, startedAt: new Date().toISOString(),
-    noteIds: draft.notes.map((note) => note.id), noteTexts: draft.notes.map((note) => note.text), text: message.text,
-    pageKeys, images: pageKeys.map((key) => draft.images[key]!),
   };
 }
 
@@ -108,9 +98,9 @@ export async function sendReview(agents: ReviewAgents, agentId: string, message:
   return { status: "sent" };
 }
 
-export async function submitReview(drafts: ReviewDrafts, scope: string, agents: ReviewAgents, agentId: string, message: ReviewMessage): Promise<SendOutcome> {
-  const { draft, sendAttempt } = drafts.view(scope);
-  const attempt = sendAttempt ?? prepareReviewSend(agentId, draft, message);
+export async function submitReview(drafts: ReviewDrafts, scope: string, agents: ReviewAgents, agentId: string, preview: ReviewPreview): Promise<SendOutcome> {
+  const { sendAttempt } = drafts.view(scope);
+  const attempt = sendAttempt ?? prepareReviewSend(agentId, preview);
   if (attempt.images.length !== attempt.pageKeys.length) throw new Error("Some images from the original send are unavailable");
   if (!sendAttempt) await drafts.setSendAttempt(scope, attempt);
   const outcome = await sendReview(agents, attempt.agentId, attempt, attempt.messageId);

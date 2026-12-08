@@ -73,7 +73,7 @@ describe("review message", () => {
       ].join("\n"),
     );
     expect(message.text).not.toContain(current);
-    expect(message.images).toEqual([{ data: image.data, mimeType: image.mimeType }]);
+    expect(message.images).toEqual([image]);
   });
 
   it("names a pinned page by its pin label, on one line", () => {
