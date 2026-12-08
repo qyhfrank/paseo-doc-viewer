@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { IDBFactory } from "fake-indexeddb";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { createReviewDrafts, emptyNotePage, pageImageKey, reviewScope, sharedReviewDrafts, type PageImage } from "../client/review-draft";
-import type { PersistedReviewScope, ReviewPersistence } from "../client/review-persistence";
+import { openReviewPersistence, type PersistedReviewScope, type ReviewPersistence } from "../client/review-persistence";
 import { REVIEW_IMAGE_MAX_BASE64_CHARS, REVIEW_IMAGE_MAX_EDGE_PX, REVIEW_MAX_IMAGES, REVIEW_MAX_NOTE_CHARS, REVIEW_MAX_NOTES } from "../shared/limits";
 
 const note = (page: number, text = `note ${page}`) => ({ path: "out/report.pdf", revision: "r1", page, text });
@@ -268,6 +269,31 @@ describe("review draft persistence", () => {
     drafts.removeNote(scope, first.id);
     await drafts.setSendAttempt(scope);
     expect(persistence.deleteImages).toHaveBeenCalledWith(scope, [key]);
+  });
+
+  it("saves the image still held by a tab when another tab has removed it", async () => {
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const storage = openReviewPersistence()!;
+    const firstTab = createReviewDrafts({ persistence: storage });
+    const added = firstTab.addNote(scope, note(1))!;
+    const key = pageImageKey(added);
+    firstTab.attachImage(scope, key, image);
+    await firstTab.setSendAttempt(scope);
+
+    const secondTab = createReviewDrafts({ persistence: openReviewPersistence() });
+    await vi.waitFor(() => expect(secondTab.hydrated(scope)).toBe(true));
+    expect(secondTab.get(scope).images).toEqual({ [key]: image });
+    firstTab.detachImage(scope, key);
+    await firstTab.setSendAttempt(scope);
+    expect(await storage.load(scope)).toMatchObject({ scope: { imageKeys: [] }, images: {} });
+
+    secondTab.editNote(scope, added.id, "Edited in the second tab");
+    await secondTab.setSendAttempt(scope);
+    expect(await storage.load(scope)).toMatchObject({
+      scope: { notes: [{ ...added, text: "Edited in the second tab" }], imageKeys: [key] },
+      images: { [key]: image },
+    });
   });
 
   it("queues only the latest snapshot behind an active write", async () => {

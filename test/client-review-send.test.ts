@@ -1,7 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
-import { pageImageKey, type ReviewDraft } from "../client/review-draft";
+import { IDBFactory } from "fake-indexeddb";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { createReviewDrafts, pageImageKey, reviewScope } from "../client/review-draft";
 import { formatReview } from "../client/review-message";
-import { defaultRecipient, prepareReviewSend, recipientStatusLabel, reviewRecipients, selectedRecipientId, sendReview, type RecipientAgent } from "../client/review-send";
+import { openReviewPersistence } from "../client/review-persistence";
+import { defaultRecipient, recipientStatusLabel, reviewRecipients, selectedRecipientId, sendReview, submitReview, type RecipientAgent, type ReviewAgents } from "../client/review-send";
 
 const agent = (id: string, overrides: Partial<RecipientAgent> = {}): RecipientAgent => ({
   id,
@@ -14,9 +16,10 @@ const agent = (id: string, overrides: Partial<RecipientAgent> = {}): RecipientAg
   ...overrides,
 });
 
-function fakeAgents(snapshot: RecipientAgent | null, send = vi.fn(async () => {})) {
+function fakeAgents(snapshot: RecipientAgent | null, send: ReturnType<ReviewAgents["ref"]>["send"] = async () => {}) {
   const refresh = vi.fn(async () => (snapshot ? { agent: snapshot, project: null } : null));
-  return { agents: { ref: vi.fn(() => ({ refresh, send })) }, refresh, send };
+  const sendMessage = vi.fn(send);
+  return { agents: { ref: vi.fn((_agentId: string) => ({ refresh, send: sendMessage })) }, refresh, send: sendMessage };
 }
 
 const messageId = "review-123";
@@ -110,7 +113,7 @@ describe("send review", () => {
   });
 
   it("lets a rejected send fail so the caller keeps the draft", async () => {
-    const fake = fakeAgents(agent("a"), vi.fn(async () => { throw new Error("sendAgentMessage rejected"); }));
+    const fake = fakeAgents(agent("a"), async () => { throw new Error("sendAgentMessage rejected"); });
     await expect(sendReview(fake.agents, "a", message, messageId)).rejects.toThrow("sendAgentMessage rejected");
   });
 });
@@ -119,37 +122,88 @@ describe("retry identity", () => {
   const note = { id: "note-1", path: "report.pdf", revision: "r1", page: 0, text: "Check legend" };
   const image = { mimeType: "image/png" as const, data: "AAAA", width: 4, height: 4 };
   const key = pageImageKey(note);
-  const draft: ReviewDraft = { notes: [note], images: { [key]: image } };
 
-  it("retries with the original message ID, text and image bytes after preview metadata changes", async () => {
-    const firstMessage = formatReview(draft, () => "r1", () => "Pin before");
-    const first = prepareReviewSend("a", draft, firstMessage);
-    const changedPreview = formatReview(draft, () => "r2", () => "Pin after");
-    expect(changedPreview.text).not.toBe(first.text);
-    const retry = prepareReviewSend("a", draft, changedPreview, first);
-    expect(retry).toBe(first);
-    expect(first.messageId).toMatch(/^review-[0-9a-f]{24}$/);
-    const fake = fakeAgents(agent("a"));
-    await sendReview(fake.agents, "a", first, first.messageId);
-    await sendReview(fake.agents, "a", retry, retry.messageId);
-    expect(fake.refresh).toHaveBeenCalledTimes(2);
-    expect(fake.send.mock.calls).toEqual([
-      [firstMessage.text, { messageId: first.messageId, activeTurnBehavior: "steer", images: firstMessage.images }],
-      [firstMessage.text, { messageId: first.messageId, activeTurnBehavior: "steer", images: firstMessage.images }],
-    ]);
+  it.each([
+    ["after an error", "busy"],
+    ["after a reload", "busy"],
+    ["after a reload", "missing"],
+  ] as const)("keeps an uncertain send %s when the recipient is %s", async (when, status) => {
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const scope = reviewScope("host", "ws");
+    const storage = openReviewPersistence()!;
+    const first = createReviewDrafts({ persistence: storage });
+    await vi.waitFor(() => expect(first.hydrated(scope)).toBe(true));
+    const added = first.addNote(scope, note)!;
+    first.attachImage(scope, key, image);
+
+    const deliveries = new Map<string, unknown>();
+    const { agents, refresh, send } = fakeAgents(agent("a"), async (text, options) => {
+      const stored = await storage.load(scope);
+      expect(stored?.scope.sendAttempt?.messageId).toBe(options.messageId);
+      const payload = { text, options };
+      if (deliveries.has(options.messageId)) {
+        expect(payload).toEqual(deliveries.get(options.messageId));
+        return;
+      }
+      deliveries.set(options.messageId, payload);
+      throw new Error("Lost ACK");
+    });
+    const original = formatReview(first.get(scope), () => "r1", () => "Original pin");
+    await expect(submitReview(first, scope, agents, "a", original)).rejects.toThrow("Lost ACK");
+    const attempt = first.view(scope).sendAttempt!;
+    expect(attempt.messageId).toMatch(/^review-[0-9a-f]{24}$/);
+    expect(send).toHaveBeenCalledWith(original.text, { messageId: attempt.messageId, activeTurnBehavior: "steer", images: original.images });
+    const retrying = when === "after a reload" ? createReviewDrafts({ persistence: openReviewPersistence() }) : first;
+    await vi.waitFor(() => expect(retrying.hydrated(scope)).toBe(true));
+    const restored = retrying.view(scope).restoredSend;
+    expect(restored).toBe(when === "after a reload");
+
+    refresh.mockResolvedValueOnce(status === "busy" ? { agent: agent("a", { status: "running" }), project: null } : null);
+    expect((await submitReview(retrying, scope, agents, "a", original)).status).toBe(status);
+    expect(retrying.view(scope)).toMatchObject({ sendAttempt: attempt, restoredSend: restored });
+    expect((await storage.load(scope))?.scope.sendAttempt?.messageId).toBe(attempt.messageId);
+    expect(send).toHaveBeenCalledTimes(1);
+
+    retrying.editNote(scope, added.id, "Edited after the first send");
+    retrying.detachImage(scope, key);
+    const revised = formatReview(retrying.get(scope), () => "r2");
+    const next = await submitReview(retrying, scope, agents, "b", revised);
+    expect(next.status).toBe("sent");
+    expect(agents.ref.mock.calls).toEqual([["a"], ["a"], ["a"]]);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(deliveries.size).toBe(1);
+    expect(retrying.view(scope).sendAttempt).toBeUndefined();
+    expect(retrying.get(scope).notes).toEqual([{ ...added, text: "Edited after the first send" }]);
+    expect((await storage.load(scope))?.scope.sendAttempt).toBeUndefined();
   });
 
-  it("assigns a new message ID after changing the recipient, note set, note text or image bytes", () => {
-    const format = (input: ReviewDraft) => formatReview(input, () => "r1");
-    const first = prepareReviewSend("a", draft, format(draft));
-    expect(prepareReviewSend("b", draft, format(draft), first).messageId).not.toBe(first.messageId);
-    for (const changed of [
-      { ...draft, notes: [{ ...note, id: "note-2" }] },
-      { ...draft, notes: [{ ...note, text: "Revised text" }] },
-      { ...draft, images: { [key]: { ...image, data: "AAAB" } } },
-      { ...draft, images: {} },
-    ]) {
-      expect(prepareReviewSend("a", changed, format(changed), first).messageId).not.toBe(first.messageId);
-    }
+  it.each(["busy", "missing"] as const)("clears a fresh attempt when the recipient is %s", async (status) => {
+    const drafts = createReviewDrafts({ persistence: null });
+    const scope = reviewScope("host", "ws");
+    const added = drafts.addNote(scope, note)!;
+    const { agents, send } = fakeAgents(status === "busy" ? agent("a", { status: "running" }) : null);
+    expect((await submitReview(drafts, scope, agents, "a", formatReview(drafts.get(scope), () => "r1"))).status).toBe(status);
+    expect(send).not.toHaveBeenCalled();
+    expect(drafts.view(scope).sendAttempt).toBeUndefined();
+    expect(drafts.get(scope).notes).toEqual([added]);
+  });
+
+  it("creates a fresh payload after Keep draft clears the uncertain attempt", async () => {
+    const drafts = createReviewDrafts({ persistence: null });
+    const scope = reviewScope("host", "ws");
+    const added = drafts.addNote(scope, note)!;
+    const { agents } = fakeAgents(agent("a"), async () => { throw new Error("Lost ACK"); });
+    await expect(submitReview(drafts, scope, agents, "a", formatReview(drafts.get(scope), () => "r1"))).rejects.toThrow("Lost ACK");
+    const original = drafts.view(scope).sendAttempt!;
+    await drafts.setSendAttempt(scope);
+    drafts.editNote(scope, added.id, "Revised text");
+
+    const next = fakeAgents(agent("b"));
+    const revised = formatReview(drafts.get(scope), () => "r1");
+    await expect(submitReview(drafts, scope, next.agents, "b", revised)).resolves.toEqual({ status: "sent" });
+    expect(next.agents.ref).toHaveBeenCalledWith("b");
+    expect(next.send).toHaveBeenCalledWith(revised.text, { messageId: expect.any(String), activeTurnBehavior: "steer" });
+    expect(next.send.mock.calls[0]![1].messageId).not.toBe(original.messageId);
   });
 });

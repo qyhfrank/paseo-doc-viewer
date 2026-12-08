@@ -1,4 +1,4 @@
-import { randomHex, type ReviewDraft, type SendAttempt } from "./review-draft";
+import { randomHex, type ReviewDraft, type ReviewDrafts, type SendAttempt } from "./review-draft";
 import type { ReviewMessage } from "./review-message";
 
 export interface RecipientAgent {
@@ -79,14 +79,7 @@ export function selectedRecipientId(recipients: readonly ReviewRecipient[], pick
 
 const sameImage = (a: ReviewMessage["images"][number], b: ReviewMessage["images"][number]) => a.mimeType === b.mimeType && a.data === b.data;
 
-export function prepareReviewSend(agentId: string, draft: ReviewDraft, message: ReviewMessage, previous?: SendAttempt): SendAttempt {
-  if (previous?.agentId === agentId && previous.noteIds.length === draft.notes.length &&
-      draft.notes.every((note) => previous.noteTexts[previous.noteIds.indexOf(note.id)] === note.text) &&
-      previous.images.length === message.images.length && previous.pageKeys.every((key, index) =>
-        draft.images[key] && sameImage(draft.images[key]!, previous.images[index]!))) {
-    // Pins and current revisions can change the preview without changing the draft.
-    return previous;
-  }
+export function prepareReviewSend(agentId: string, draft: ReviewDraft, message: ReviewMessage): SendAttempt {
   const remaining = new Map(Object.entries(draft.images));
   const pageKeys = message.images.map((image) => {
     const page = [...remaining].find(([, candidate]) => sameImage(candidate, image));
@@ -113,4 +106,15 @@ export async function sendReview(agents: ReviewAgents, agentId: string, message:
   const images = message.images.map(({ data, mimeType }) => ({ data, mimeType }));
   await handle.send(message.text, { messageId, activeTurnBehavior: "steer", ...(images.length > 0 ? { images } : {}) });
   return { status: "sent" };
+}
+
+export async function submitReview(drafts: ReviewDrafts, scope: string, agents: ReviewAgents, agentId: string, message: ReviewMessage): Promise<SendOutcome> {
+  const { draft, sendAttempt } = drafts.view(scope);
+  const attempt = sendAttempt ?? prepareReviewSend(agentId, draft, message);
+  if (attempt.images.length !== attempt.pageKeys.length) throw new Error("Some images from the original send are unavailable");
+  if (!sendAttempt) await drafts.setSendAttempt(scope, attempt);
+  const outcome = await sendReview(agents, attempt.agentId, attempt, attempt.messageId);
+  if (outcome.status === "sent") await drafts.finishSend(scope, attempt.noteIds);
+  else if (!sendAttempt) await drafts.setSendAttempt(scope);
+  return outcome;
 }

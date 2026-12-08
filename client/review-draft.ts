@@ -71,6 +71,7 @@ export interface SendAttempt {
   readonly agentId: string;
   readonly startedAt: string;
   readonly text: string;
+  /** The original image list survives even if some of the corresponding bytes are unavailable. */
   readonly pageKeys: readonly string[];
   readonly images: readonly PageImage[];
 }
@@ -79,6 +80,7 @@ interface DraftView {
   readonly draft: ReviewDraft;
   readonly hydrated: boolean;
   readonly persistError: string | null;
+  readonly missingImageCount?: number;
   readonly sendAttempt?: SendAttempt;
   readonly restoredSend: boolean;
 }
@@ -95,7 +97,7 @@ interface ScopeState {
   restoredNotes: number;
   loading?: Promise<void>;
   loadFailed?: boolean;
-  savedImages: Record<string, PageImage>;
+  savedImageKeys: readonly string[];
   timer?: ReturnType<typeof setTimeout>;
   dirty: boolean;
   writing?: Promise<void>;
@@ -128,7 +130,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
     try {
       const saved = await storage.load(scope);
       if (saved) {
-        state.savedImages = saved.images;
+        state.savedImageKeys = saved.scope.imageKeys;
         if (!state.cleared) {
           const { draft } = state.view;
           const localIds = new Set(draft.notes.map((note) => note.id));
@@ -148,6 +150,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
           state.view = {
             ...state.view,
             draft: withNotes({ notes: draft.notes, images: { ...draftImages, ...draft.images } }, [...restored, ...draft.notes]),
+            missingImageCount: saved.missingImageCount,
             sendAttempt,
             restoredSend: Boolean(sendAttempt),
           };
@@ -172,7 +175,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
     state = {
       view: { draft: EMPTY, hydrated: !storage, persistError: null, restoredSend: false },
       storage, hostId, workspaceId: scope.slice(separator + 1),
-      composing: new Map(), touchedPaths: new Set(), restoredPaths: new Set(), cleared: false, restoredNotes: 0, savedImages: {}, dirty: false,
+      composing: new Map(), touchedPaths: new Set(), restoredPaths: new Set(), cleared: false, restoredNotes: 0, savedImageKeys: [], dirty: false,
     };
     states.set(scope, state);
     if (storage) state.loading = hydrate(scope, state, storage);
@@ -183,7 +186,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
     const { draft, sendAttempt } = state.view;
     if (draft.notes.length === 0 && state.composing.size === 0 && !sendAttempt) {
       await storage.deleteScope(scope);
-      state.savedImages = {};
+      state.savedImageKeys = [];
       return;
     }
     const images = { ...draft.images };
@@ -201,16 +204,16 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
       version: 1, hostId: state.hostId, workspaceId: state.workspaceId, notes: draft.notes,
       imageKeys: Object.keys(images), composing: Object.fromEntries(state.composing), sendAttempt: attempt, updatedAt: now(),
     };
-    const changed = Object.entries(images).filter(([key, image]) => state.savedImages[key] !== image);
-    const removed = Object.keys(state.savedImages).filter((key) => !(key in images));
-    if (storage.saveScopeAndImages && (changed.length > 0 || removed.length > 0)) {
-      await storage.saveScopeAndImages(scope, value, { put: Object.fromEntries(changed), remove: removed });
+    const removed = state.savedImageKeys.filter((key) => !Object.hasOwn(images, key));
+    // A different tab can delete any of these images between saves.
+    if (storage.saveScopeAndImages && (value.imageKeys.length > 0 || removed.length > 0)) {
+      await storage.saveScopeAndImages(scope, value, { put: images, remove: removed });
     } else {
-      for (const [key, image] of changed) await storage.putImage(scope, key, image);
+      for (const [key, image] of Object.entries(images)) await storage.putImage(scope, key, image);
       await storage.saveScope(scope, value);
       if (removed.length > 0) await storage.deleteImages(scope, removed);
     }
-    state.savedImages = images;
+    state.savedImageKeys = value.imageKeys;
   }
 
   function save(scope: string, state: ScopeState): Promise<void> {
@@ -332,7 +335,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
       state.cleared = true;
       state.composing.clear();
       state.restoredPaths.clear();
-      publish(state, { draft: EMPTY, sendAttempt: undefined, restoredSend: false });
+      publish(state, { draft: EMPTY, sendAttempt: undefined, restoredSend: false, missingImageCount: undefined });
       void save(scope, state);
     },
   };

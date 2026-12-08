@@ -734,6 +734,11 @@ try {
   await expect(page.getByText(/^Could not send the review: sendAgentMessage rejected/)).toBeVisible();
   await expect(page.getByText("2 notes", { exact: true })).toBeVisible();
   expect(await page.evaluate(() => window.__sentReviews.length)).toBe(0);
+  await page.evaluate(() => window.__setAgentStatus("broken", "running"));
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(page.getByText("Broken agent is not ready (busy). The previous send is still unconfirmed.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
+  await page.getByRole("button", { name: "Keep draft", exact: true }).click();
   await page.request.get(`http://127.0.0.1:${port}/touch/statement.pdf`);
   const sinceNoteRewrite = await rpcCallCount();
   await rpcAnswered(sinceNoteRewrite, "doc.open", { path: "statement.pdf" });

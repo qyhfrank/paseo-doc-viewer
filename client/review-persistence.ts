@@ -17,7 +17,7 @@ interface ImageChanges {
 }
 
 export interface ReviewPersistence {
-  load(scope: string): Promise<{ scope: PersistedReviewScope; images: Record<string, PageImage> } | null>;
+  load(scope: string): Promise<{ scope: PersistedReviewScope; images: Record<string, PageImage>; missingImageCount?: number } | null>;
   saveScope(scope: string, value: PersistedReviewScope): Promise<void>;
   // Commit the scope and its image changes together so a reload or orphan sweep sees both.
   saveScopeAndImages?(scope: string, value: PersistedReviewScope, images: ImageChanges): Promise<void>;
@@ -124,12 +124,20 @@ export function openReviewPersistence(): ReviewPersistence | null {
         const value = await result(tx.objectStore(SCOPES).get(scope)) as PersistedReviewScope | undefined;
         if (!value) return null;
         const store = tx.objectStore(IMAGES);
-        const records = await Promise.all(value.imageKeys.map(async (key) => {
-          const record = await result(store.get([scope, key])) as ImageRecord | undefined;
-          if (!record) throw new Error("A saved review image is missing");
-          return [key, record.image] as const;
-        }));
-        return { scope: value, images: Object.fromEntries(records) };
+        const records = await Promise.all(value.imageKeys.map((key) =>
+          result(store.get([scope, key])) as Promise<ImageRecord | undefined>));
+        const images = Object.fromEntries(records.flatMap((record) => record ? [[record.imageKey, record.image] as const] : []));
+        const imageKeys = value.imageKeys.filter((key) => Object.hasOwn(images, key));
+        const missingImageCount = value.imageKeys.length - imageKeys.length;
+        if (missingImageCount === 0) return { scope: value, images };
+        const { sendAttempt } = value;
+        return {
+          scope: {
+            ...value, imageKeys,
+            sendAttempt: sendAttempt && { ...sendAttempt, imageKeys: sendAttempt.imageKeys.filter((key) => Object.hasOwn(images, key)) },
+          },
+          images, missingImageCount,
+        };
       });
     },
     saveScope(scope, value) {

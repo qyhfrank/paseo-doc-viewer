@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createReviewDrafts, pageImageKey, reviewScope } from "../client/review-draft";
 import { formatReview } from "../client/review-message";
 import { openReviewPersistence, type PersistedReviewScope } from "../client/review-persistence";
-import { prepareReviewSend, sendReview, type ReviewAgents } from "../client/review-send";
+import { prepareReviewSend, sendReview, submitReview, type ReviewAgents } from "../client/review-send";
 
 const note = { id: "note-123", path: "report.pdf", page: 1, revision: "r1", text: "Check legend" };
 const imageKey = pageImageKey(note);
@@ -28,6 +28,53 @@ describe("IndexedDB review persistence", () => {
     const reader = openReviewPersistence()!;
     expect(await reader.load(scope)).toEqual({ scope: record, images: { [imageKey]: image } });
     expect(await reader.load(other)).toBeNull();
+  });
+
+  it("restores notes, composing text and remaining images when image rows go missing", async () => {
+    const storage = openReviewPersistence()!;
+    const second = { ...note, id: "note-456", page: 2, text: "Check the scale" };
+    const secondKey = pageImageKey(second);
+    const secondImage = { ...image, data: "AAAB" };
+    const draft = { notes: [note, second], images: { [imageKey]: image, [secondKey]: secondImage } };
+    const { images: _frozen, ...attempt } = prepareReviewSend("agent", draft, formatReview(draft, () => "r1"));
+    const missingFrozen = `\0${attempt.messageId}\0${0}`;
+    const keptFrozen = `\0${attempt.messageId}\0${1}`;
+    await storage.putImage(scope, imageKey, image);
+    await storage.putImage(scope, secondKey, secondImage);
+    await storage.putImage(scope, missingFrozen, image);
+    await storage.putImage(scope, keptFrozen, secondImage);
+    await storage.saveScope(scope, {
+      ...record, notes: draft.notes, imageKeys: [imageKey, secondKey, missingFrozen, keptFrozen],
+      sendAttempt: { ...attempt, imageKeys: [missingFrozen, keptFrozen] },
+    });
+    await storage.deleteImages(scope, [imageKey, missingFrozen]);
+
+    expect(await storage.load(scope)).toEqual({
+      scope: {
+        ...record, notes: draft.notes, imageKeys: [secondKey, keptFrozen],
+        sendAttempt: { ...attempt, imageKeys: [keptFrozen] },
+      },
+      images: { [secondKey]: secondImage, [keptFrozen]: secondImage },
+      missingImageCount: 2,
+    });
+    const reloaded = createReviewDrafts({ persistence: storage });
+    await vi.waitFor(() => expect(reloaded.hydrated(scope)).toBe(true));
+    expect(reloaded.view(scope)).toMatchObject({
+      draft: { notes: draft.notes, images: { [secondKey]: secondImage } },
+      sendAttempt: { ...attempt, images: [secondImage] },
+      persistError: null, missingImageCount: 2,
+    });
+    expect(reloaded.composing(scope, note.path)).toEqual(record.composing[note.path]);
+    const agents = { ref: vi.fn() };
+    await expect(submitReview(reloaded, scope, agents, "agent", formatReview(reloaded.get(scope), () => "r1")))
+      .rejects.toThrow("Some images from the original send are unavailable");
+    expect(agents.ref).not.toHaveBeenCalled();
+    expect(reloaded.view(scope).sendAttempt?.messageId).toBe(attempt.messageId);
+    await reloaded.setSendAttempt(scope);
+    expect(await storage.load(scope)).toEqual({
+      scope: { ...record, updatedAt: expect.any(String), notes: draft.notes, imageKeys: [secondKey], sendAttempt: undefined },
+      images: { [secondKey]: secondImage },
+    });
   });
 
   it("deletes both unlisted images and images without a scope, leaving listed images", async () => {
