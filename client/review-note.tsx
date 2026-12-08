@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { TextInput, useToast } from "@getpaseo/plugin/client/react-native";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
 import { REVIEW_MAX_IMAGES, REVIEW_MAX_NOTE_CHARS } from "../shared/limits";
 import { reviewPageImageRpc } from "../shared/rpc";
@@ -13,6 +13,15 @@ export const REVIEW_SCREEN_ID = "review";
 
 export function reviewScreen(workspaceId: string) {
   return { screenId: REVIEW_SCREEN_ID, params: { workspaceId } };
+}
+
+export function useRestoredReviewToast(scope: string, hydrated: boolean) {
+  const toast = useToast();
+  useEffect(() => {
+    if (!hydrated) return;
+    const count = reviewDrafts.takeRestoredNotes(scope);
+    if (count > 0) toast.show(`Restored ${count} review ${count === 1 ? "note" : "notes"} from your last session`);
+  }, [scope, hydrated, toast]);
 }
 
 export function canAttachPage(draft: ReviewDraft, note: Pick<ReviewNote, "path" | "revision" | "page" | "unit">): boolean {
@@ -45,6 +54,7 @@ export function NoteComposer({ scope, workspaceId, path, revision, page, unit = 
     const kept = reviewDrafts.composing(scope, path);
     return kept?.page === page && reviewUnit(kept) === unit ? kept.text : "";
   });
+  const restored = reviewDrafts.wasComposingRestored(scope, path);
   const type = (value: string) => {
     const anchor = value.trim() ? anchorRevision : null;
     setPinned(anchor);
@@ -64,6 +74,7 @@ export function NoteComposer({ scope, workspaceId, path, revision, page, unit = 
       if (text.trim()) toast.error("The review draft is full; send or remove notes first");
       return;
     }
+    reviewDrafts.setComposing(scope, path, null);
     setBusy(true);
     try {
       if (attach && attachable) await attachPage(scope, note, password);
@@ -71,12 +82,15 @@ export function NoteComposer({ scope, workspaceId, path, revision, page, unit = 
     } catch (failure) {
       toast.error(`Note added without the page image: ${errorText(failure)}`);
     }
-    close();
+    onClose();
   };
   return (
     <View style={[styles.toolbar, { flexDirection: "column", alignItems: "stretch", gap: 8 }]}>
       <Text style={styles.label}>Note on {unit} {page + 1}</Text>
-      {anchorRevision !== revision ? <Text style={[styles.label, { color: theme.colors.statusWarning }]}>The file changed while you were writing. This note refers to the older version.</Text> : null}
+      {pinned !== null && pinned !== revision ? <Text style={[styles.label, { color: theme.colors.statusWarning }]}>
+        {restored ? "The file changed since you started this note. It will be filed against the version you were reading."
+          : "The file changed while you were writing. This note refers to the older version."}
+      </Text> : null}
       <TextInput
         value={text}
         onChangeText={type}
@@ -95,7 +109,7 @@ export function NoteComposer({ scope, workspaceId, path, revision, page, unit = 
         <ToolbarButton theme={theme} styles={styles} icon="Check" label="Add note" variant="primary" disabled={!text.trim() || busy} onPress={() => void add()} />
       </View>
       {unit === "page" && anchorRevision === revision && !attachable ? <Text style={styles.muted}>{REVIEW_MAX_IMAGES} page images are already attached</Text> : null}
-      <Text style={styles.muted}>Notes stay on this device until sent and are lost when the app reloads.</Text>
+      {!reviewDrafts.canPersist(scope) ? <Text style={styles.muted}>Notes stay on this device until sent and are lost when the app reloads.</Text> : null}
     </View>
   );
 }

@@ -49,6 +49,7 @@
     "@types/react-dom": "^19.1.9",
     "esbuild": "^0.28.2",
     "exceljs": "^4.4.0",
+    "fake-indexeddb": "^6.2.9",
     "jszip": "^3.10.2",
     "paseo-plugin-devkit": "0.2.0",
     "pdf-lib": "^1.17.1",

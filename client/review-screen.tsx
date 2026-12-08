@@ -2,17 +2,17 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginScreenProps, usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { copyText, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { useQueries, useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { errorText } from "../shared/errors";
 import { REVIEW_MAX_NOTE_CHARS } from "../shared/limits";
 import { docOpenRpc, viewerStateReadRpc } from "../shared/rpc";
 import { baseName, humanSize } from "./format";
 import { documentQueryOptions, viewerMarksQueryKey } from "./queries";
-import { noteLocation, pageImageKey, reviewDrafts, reviewScope, reviewUnit, type ReviewNote, useReviewDraft } from "./review-draft";
+import { noteLocation, pageImageKey, reviewDrafts, reviewScope, reviewUnit, type ReviewNote, type SendAttempt, useReviewDraft } from "./review-draft";
 import { formatReview, noteRevisionStatus, type PinLabel } from "./review-message";
-import { canAttachPage, useAttachPage } from "./review-note";
-import { recipientStatusLabel, type ReviewRecipient, reviewRecipients, selectedRecipientId, sendReview } from "./review-send";
+import { canAttachPage, useAttachPage, useRestoredReviewToast } from "./review-note";
+import { prepareReviewSend, recipientStatusLabel, type ReviewRecipient, reviewRecipients, selectedRecipientId, sendReview } from "./review-send";
 import { makeStyles, MessageState, type Styles, ToolbarButton } from "./ui";
 import { useBottomInset } from "./use-bottom-inset";
 
@@ -26,7 +26,8 @@ export function ReviewScreen({ host, theme, layout, params, navigation }: Plugin
   const styles = useMemo(() => makeStyles(theme, layout.compact, bottomInset), [theme, layout.compact, bottomInset]);
   const workspaceId = params.workspaceId ?? "";
   const scope = reviewScope(host?.id, workspaceId);
-  const draft = useReviewDraft(scope);
+  const { draft, hydrated, persistError, sendAttempt, restoredSend } = useReviewDraft(scope);
+  useRestoredReviewToast(scope, hydrated);
   const toast = useToast();
   const paseo = usePaseo();
   const openDocument = useRpc(docOpenRpc);
@@ -36,6 +37,7 @@ export function ReviewScreen({ host, theme, layout, params, navigation }: Plugin
   const [recipientId, setRecipientId] = useState<string | null>(null);
   const [preselectedId, setPreselectedId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
   const [attaching, setAttaching] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
 
@@ -76,26 +78,34 @@ export function ReviewScreen({ host, theme, layout, params, navigation }: Plugin
     );
   };
 
-  const send = async () => {
-    if (!recipient) return;
-    const sent = draft.notes.map((note) => note.id);
-    const name = agentName(recipient);
+  const nameFor = (id: string) => {
+    const agent = recipients.find((each) => each.id === id);
+    return agent ? agentName(agent) : id;
+  };
+
+  const send = async (agentId: string, replay?: SendAttempt) => {
+    if (!hydrated || sendingRef.current) return;
+    const name = nameFor(agentId);
+    sendingRef.current = true;
     setSending(true);
     setOutcome(null);
     try {
-      const result = await sendReview(paseo.agents, recipient.id, message);
+      const attempt = replay ?? prepareReviewSend(agentId, draft, message, sendAttempt);
+      await reviewDrafts.setSendAttempt(scope, attempt);
+      const result = await sendReview(paseo.agents, agentId, attempt, attempt.messageId);
       if (result.status === "sent") {
-        reviewDrafts.removeNotes(scope, sent);
+        await reviewDrafts.finishSend(scope, attempt.noteIds);
         setRecipientId(null);
-        setOutcome({ tone: "done", text: `Review sent to ${name}`, agentId: recipient.id });
-      } else if (result.status === "busy") {
-        setOutcome({ tone: "danger", text: `${name} is not ready (${result.label.toLowerCase()}). Nothing was sent; the draft is kept.` });
+        setOutcome({ tone: "done", text: `Review sent to ${name}`, agentId });
       } else {
-        setOutcome({ tone: "danger", text: `${name} is no longer available. Nothing was sent; the draft is kept.` });
+        await reviewDrafts.setSendAttempt(scope);
+        const reason = result.status === "busy" ? `is not ready (${result.label.toLowerCase()})` : "is no longer available";
+        setOutcome({ tone: "danger", text: `${name} ${reason}. Nothing was sent; the draft is kept.` });
       }
     } catch (failure) {
       setOutcome({ tone: "danger", text: `Could not send the review: ${errorText(failure) || "unknown error"}. The draft is kept.` });
     } finally {
+      sendingRef.current = false;
       setSending(false);
       void agents.refetch();
     }
@@ -123,9 +133,34 @@ export function ReviewScreen({ host, theme, layout, params, navigation }: Plugin
     setEditing(null);
   };
 
+  const locked = sending || attaching !== null;
+  const notices = <>
+    {persistError ? <Text style={styles.danger} accessibilityRole="alert">This draft is only in memory: the browser refused to store it ({persistError}). It will be lost if the app reloads.</Text> : null}
+    {restoredSend && sendAttempt ? <View style={[styles.card, { padding: 12, gap: 8 }]}>
+      <Text style={[styles.label, { color: theme.colors.statusWarning }]} accessibilityRole="alert">
+        A send started before the app reloaded. It may have reached {nameFor(sendAttempt.agentId)}.
+      </Text>
+      <View style={[styles.toolbarGroup, { flexWrap: "wrap" }]}>
+        {navigation ? <ToolbarButton theme={theme} styles={styles} label="Open chat" onPress={() => navigation.openAgent({ agentId: sendAttempt.agentId })} /> : null}
+        <ToolbarButton theme={theme} styles={styles} label="Send again" disabled={locked || editing !== null} onPress={() => void send(sendAttempt.agentId, sendAttempt)} />
+        <ToolbarButton theme={theme} styles={styles} label="Keep draft" disabled={locked} onPress={() => void reviewDrafts.setSendAttempt(scope)} />
+      </View>
+    </View> : null}
+  </>;
+  const retry = sendAttempt && !restoredSend && !sending
+    ? <ToolbarButton theme={theme} styles={styles} label="Retry" disabled={locked || editing !== null}
+      onPress={() => void send(sendAttempt.agentId, draft.notes.length === 0 ? sendAttempt : undefined)} /> : null;
+
+  if (!hydrated) {
+    return <View ref={ref} onLayout={onLayout} style={styles.screen}><ActivityIndicator accessibilityLabel="Loading review draft" color={theme.colors.foregroundMuted} /></View>;
+  }
+
   if (draft.notes.length === 0) {
     return (
       <View ref={ref} onLayout={onLayout} style={styles.screen}>
+        {notices}
+        {outcome?.tone === "danger" ? <Text style={styles.danger} accessibilityRole="alert">{outcome.text}</Text> : null}
+        {retry}
         {outcome?.tone === "done" ? (
           <MessageState theme={theme} styles={styles} icon="Send" title={outcome.text} detail="The sent notes were removed from the draft."
             action={navigation ? { label: "Open agent", onPress: () => navigation.openAgent({ agentId: outcome.agentId }) } : undefined} />
@@ -138,7 +173,6 @@ export function ReviewScreen({ host, theme, layout, params, navigation }: Plugin
   }
 
   const groups = paths.map((path) => ({ path, notes: draft.notes.filter((note) => note.path === path).sort((a, b) => a.page - b.page) }));
-  const locked = sending || attaching !== null;
 
   return (
     <View ref={ref} onLayout={onLayout} style={styles.screen}>
@@ -148,9 +182,7 @@ export function ReviewScreen({ host, theme, layout, params, navigation }: Plugin
         <ToolbarButton theme={theme} styles={styles} icon="Copy" label="Copy review" onPress={copy} />
       </View>
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: styles.gutter, paddingBottom: styles.gutter + styles.bottomInset, gap: 16 }}>
-        <Text style={styles.muted}>
-          Notes are kept in this app session only and are lost when the app reloads. Nothing is sent until you choose an agent and press Send review.
-        </Text>
+        {notices}
         {groups.map((group) => (
           <View key={group.path} style={{ gap: 8 }}>
             <Text style={[styles.text, { fontWeight: "600" }]} numberOfLines={1}>{group.path}</Text>
@@ -213,7 +245,8 @@ export function ReviewScreen({ host, theme, layout, params, navigation }: Plugin
         ) : null}
         <View style={styles.toolbarGroup}>
           <ToolbarButton theme={theme} styles={styles} icon="Send" label={recipient ? `Send review to ${agentName(recipient)}` : "Send review"} variant={editing ? "default" : "primary"}
-            disabled={!recipient?.ready || locked || editing !== null} onPress={() => void send()} />
+            disabled={!recipient?.ready || locked || editing !== null} onPress={() => { if (recipient) void send(recipient.id); }} />
+          {retry}
           {sending ? <ActivityIndicator size="small" color={theme.colors.foregroundMuted} /> : null}
         </View>
         {recipient && !recipient.ready ? (

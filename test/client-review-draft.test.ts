@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { createReviewDrafts, emptyNotePage, pageImageKey, reviewScope, sharedReviewDrafts } from "../client/review-draft";
+import { createReviewDrafts, emptyNotePage, pageImageKey, reviewScope, sharedReviewDrafts, type PageImage } from "../client/review-draft";
+import type { PersistedReviewScope, ReviewPersistence } from "../client/review-persistence";
 import { REVIEW_IMAGE_MAX_BASE64_CHARS, REVIEW_IMAGE_MAX_EDGE_PX, REVIEW_MAX_IMAGES, REVIEW_MAX_NOTE_CHARS, REVIEW_MAX_NOTES } from "../shared/limits";
 
 const note = (page: number, text = `note ${page}`) => ({ path: "out/report.pdf", revision: "r1", page, text });
@@ -138,5 +139,162 @@ describe("note being typed", () => {
     expect(emptyNotePage(2, 1)).toBe(0);
     expect(emptyNotePage(4, 3)).toBe(2);
     expect(emptyNotePage(0, 0)).toBeNull();
+  });
+});
+
+function memoryPersistence(): ReviewPersistence {
+  const scopes = new Map<string, PersistedReviewScope>();
+  const images = new Map<string, Record<string, PageImage>>();
+  return {
+    load: vi.fn(async (scope) => {
+      const value = scopes.get(scope);
+      return value ? structuredClone({ scope: value, images: images.get(scope) ?? {} }) : null;
+    }),
+    saveScope: vi.fn(async (scope, value) => { scopes.set(scope, structuredClone(value)); }),
+    putImage: vi.fn(async (scope, key, image) => {
+      images.set(scope, { ...images.get(scope), [key]: structuredClone(image) });
+    }),
+    deleteImages: vi.fn(async (scope, keys) => {
+      const saved = images.get(scope);
+      if (saved) for (const key of keys) delete saved[key];
+    }),
+    collectOrphans: vi.fn(async () => 0),
+    deleteScope: vi.fn(async (scope) => { scopes.delete(scope); images.delete(scope); }),
+  };
+}
+
+const scope = reviewScope("host-a", "ws-1");
+const composing = { revision: "r1", page: 2, text: "Half typed" };
+
+describe("review draft persistence", () => {
+  it("writes to and restores from a host and workspace partition, with independent random note IDs", async () => {
+    const persistence = memoryPersistence();
+    const drafts = createReviewDrafts({ persistence });
+    const first = drafts.addNote(scope, note(1))!;
+    const key = pageImageKey(first);
+    drafts.attachImage(scope, key, image);
+    drafts.setComposing(scope, first.path, composing);
+    await drafts.setSendAttempt(scope);
+    const restored = createReviewDrafts({ persistence });
+    expect(restored.get(scope).notes).toEqual([]);
+    expect(restored.hydrated(scope)).toBe(false);
+    await vi.waitFor(() => expect(restored.hydrated(scope)).toBe(true));
+    expect(restored.get(scope)).toEqual({ notes: [first], images: { [key]: image } });
+    expect(restored.composing(scope, first.path)).toEqual(composing);
+    expect(restored.wasComposingRestored(scope, first.path)).toBe(true);
+    expect(restored.takeRestoredNotes(scope)).toBe(1);
+    expect(restored.takeRestoredNotes(scope)).toBe(0);
+    const later = restored.addNote(scope, note(2))!;
+    expect(first.id).toMatch(/^note-[0-9a-f]{16}$/);
+    expect(later.id).toMatch(/^note-[0-9a-f]{16}$/);
+    expect(later.id).not.toBe(first.id);
+    for (const other of [reviewScope("host-b", "ws-1"), reviewScope("host-a", "ws-2")]) {
+      restored.get(other);
+      await vi.waitFor(() => expect(restored.hydrated(other)).toBe(true));
+      expect(restored.get(other).notes).toEqual([]);
+    }
+  });
+
+  it("merges notes, images and composing edits made during hydration before writing", async () => {
+    const persistence = memoryPersistence();
+    const prior = createReviewDrafts({ persistence });
+    const first = prior.addNote(scope, note(1))!;
+    const firstKey = pageImageKey(first);
+    prior.attachImage(scope, firstKey, image);
+    prior.setComposing(scope, first.path, composing);
+    prior.setComposing(scope, "keep.pdf", composing);
+    prior.setComposing(scope, "discard.pdf", composing);
+    await prior.setSendAttempt(scope);
+
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    const saveScope = vi.fn<ReviewPersistence["saveScope"]>((...args) => persistence.saveScope(...args));
+    const drafts = createReviewDrafts({ persistence: { ...persistence, saveScope, load: async (key) => {
+      await gate;
+      return persistence.load(key);
+    } } });
+    const second = drafts.addNote(scope, note(2))!;
+    const secondKey = pageImageKey(second);
+    drafts.attachImage(scope, secondKey, image);
+    const replacement = { ...composing, text: "New text" };
+    drafts.setComposing(scope, first.path, replacement);
+    drafts.setComposing(scope, "discard.pdf", null);
+    expect(drafts.get(scope).notes).toEqual([second]);
+    expect(saveScope).not.toHaveBeenCalled();
+    resume();
+    await drafts.setSendAttempt(scope);
+    expect(saveScope).toHaveBeenCalledTimes(1);
+    expect(drafts.get(scope)).toEqual({ notes: [first, second], images: { [firstKey]: image, [secondKey]: image } });
+    expect(drafts.composing(scope, first.path)).toEqual(replacement);
+    expect(drafts.composing(scope, "keep.pdf")).toEqual(composing);
+    expect(drafts.composing(scope, "discard.pdf")).toBeUndefined();
+    expect(await persistence.load(scope)).toMatchObject({ scope: { notes: [first, second], composing: { [first.path]: replacement, "keep.pdf": composing } } });
+  });
+
+  it("leaves a scope without a host in memory", async () => {
+    const persistence = memoryPersistence();
+    const drafts = createReviewDrafts({ persistence });
+    const temporary = reviewScope(undefined, "ws-1");
+    drafts.addNote(temporary, note(1));
+    drafts.setComposing(temporary, "a.pdf", composing);
+    await drafts.setSendAttempt(temporary);
+    expect(drafts.hydrated(temporary)).toBe(true);
+    expect(persistence.load).not.toHaveBeenCalled();
+    expect(persistence.saveScope).not.toHaveBeenCalled();
+    expect(persistence.deleteScope).not.toHaveBeenCalled();
+  });
+
+  it("keeps edits after a failed write, then clears the error on a successful write", async () => {
+    const persistence = memoryPersistence();
+    const saveScope = vi.fn<ReviewPersistence["saveScope"]>((...args) => persistence.saveScope(...args)).mockRejectedValueOnce(new Error("Quota exceeded"));
+    const drafts = createReviewDrafts({ persistence: { ...persistence, saveScope } });
+    const added = drafts.addNote(scope, note(1))!;
+    await vi.waitFor(() => expect(drafts.persistError(scope)).toBe("Quota exceeded"));
+    expect(drafts.get(scope).notes).toEqual([added]);
+    drafts.editNote(scope, added.id, "Edited");
+    await vi.waitFor(() => expect(drafts.persistError(scope)).toBeNull());
+    expect((await persistence.load(scope))?.scope.notes[0]?.text).toBe("Edited");
+  });
+
+  it("asks the adapter to delete an image when its last note is removed", async () => {
+    const persistence = memoryPersistence();
+    const drafts = createReviewDrafts({ persistence });
+    const first = drafts.addNote(scope, note(1))!;
+    drafts.addNote(scope, note(2));
+    const key = pageImageKey(first);
+    drafts.attachImage(scope, key, image);
+    await drafts.setSendAttempt(scope);
+    expect(persistence.putImage).toHaveBeenCalledWith(scope, key, image);
+    drafts.removeNote(scope, first.id);
+    await drafts.setSendAttempt(scope);
+    expect(persistence.deleteImages).toHaveBeenCalledWith(scope, [key]);
+  });
+
+  it("queues only the latest snapshot behind an active write", async () => {
+    const persistence = memoryPersistence();
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    const saveScope = vi.fn<ReviewPersistence["saveScope"]>((...args) => persistence.saveScope(...args)).mockImplementationOnce(async (...args) => {
+      await gate;
+      await persistence.saveScope(...args);
+    });
+    const drafts = createReviewDrafts({ persistence: { ...persistence, saveScope } });
+    const added = drafts.addNote(scope, note(1))!;
+    await vi.waitFor(() => expect(saveScope).toHaveBeenCalledTimes(1));
+    drafts.editNote(scope, added.id, "Interim");
+    drafts.editNote(scope, added.id, "Last");
+    const saved = drafts.setSendAttempt(scope);
+    expect(saveScope).toHaveBeenCalledTimes(1);
+    resume();
+    await saved;
+    expect(saveScope).toHaveBeenCalledTimes(2);
+    expect((await persistence.load(scope))?.scope.notes[0]?.text).toBe("Last");
+  });
+
+  it("uses the v2 global key", () => {
+    const global = {};
+    const drafts = sharedReviewDrafts(global);
+    expect(Object.getOwnPropertySymbols(global)).toEqual([Symbol.for("paseo-doc-viewer/review-drafts/v2")]);
+    expect(sharedReviewDrafts(global)).toBe(drafts);
   });
 });

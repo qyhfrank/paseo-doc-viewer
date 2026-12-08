@@ -1,3 +1,4 @@
+import { randomHex, type ReviewDraft, type SendAttempt } from "./review-draft";
 import type { ReviewMessage } from "./review-message";
 
 export interface RecipientAgent {
@@ -18,7 +19,7 @@ export interface ReviewRecipient extends RecipientAgent {
 
 interface AgentHandle {
   refresh(): Promise<{ agent: RecipientAgent } | null>;
-  send(text: string, options: { activeTurnBehavior: "steer"; images?: { data: string; mimeType: string }[] }): Promise<void>;
+  send(text: string, options: { messageId: string; activeTurnBehavior: "steer"; images?: { data: string; mimeType: string }[] }): Promise<void>;
 }
 
 export interface ReviewAgents {
@@ -76,15 +77,40 @@ export function selectedRecipientId(recipients: readonly ReviewRecipient[], pick
   return defaultRecipient(recipients)?.id ?? null;
 }
 
+const sameImage = (a: ReviewMessage["images"][number], b: ReviewMessage["images"][number]) => a.mimeType === b.mimeType && a.data === b.data;
+
+export function prepareReviewSend(agentId: string, draft: ReviewDraft, message: ReviewMessage, previous?: SendAttempt): SendAttempt {
+  if (previous?.agentId === agentId && previous.noteIds.length === draft.notes.length &&
+      draft.notes.every((note) => previous.noteTexts[previous.noteIds.indexOf(note.id)] === note.text) &&
+      previous.images.length === message.images.length && previous.pageKeys.every((key, index) =>
+        draft.images[key] && sameImage(draft.images[key]!, previous.images[index]!))) {
+    // Pins and current revisions can change the preview without changing the draft.
+    return previous;
+  }
+  const remaining = new Map(Object.entries(draft.images));
+  const pageKeys = message.images.map((image) => {
+    const page = [...remaining].find(([, candidate]) => sameImage(candidate, image));
+    if (!page) throw new Error("Review message contains an image outside the draft");
+    remaining.delete(page[0]);
+    return page[0];
+  });
+  return {
+    messageId: `review-${randomHex(12)}`, agentId, startedAt: new Date().toISOString(),
+    noteIds: draft.notes.map((note) => note.id), noteTexts: draft.notes.map((note) => note.text), text: message.text,
+    pageKeys, images: pageKeys.map((key) => draft.images[key]!),
+  };
+}
+
 // The agent's state is read again right before sending, with nothing awaited in between, and the
 // send never asks for "interrupt". Residual race: a turn that starts between the two calls gets the
 // review steered into it on providers that can steer, and replaced on the others, because the
 // daemon's "steer" falls back to replacing the turn. Closing it needs an idle-only send in Paseo.
-export async function sendReview(agents: ReviewAgents, agentId: string, message: ReviewMessage): Promise<SendOutcome> {
+export async function sendReview(agents: ReviewAgents, agentId: string, message: ReviewMessage, messageId = `review-${randomHex(12)}`): Promise<SendOutcome> {
   const handle = agents.ref(agentId);
   const current = (await handle.refresh())?.agent;
   if (!current || !isOpen(current)) return { status: "missing" };
   if (!isReady(current)) return { status: "busy", label: recipientStatusLabel(current) };
-  await handle.send(message.text, { activeTurnBehavior: "steer", ...(message.images.length > 0 ? { images: [...message.images] } : {}) });
+  const images = message.images.map(({ data, mimeType }) => ({ data, mimeType }));
+  await handle.send(message.text, { messageId, activeTurnBehavior: "steer", ...(images.length > 0 ? { images } : {}) });
   return { status: "sent" };
 }

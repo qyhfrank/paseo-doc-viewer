@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { defaultRecipient, recipientStatusLabel, reviewRecipients, selectedRecipientId, sendReview, type RecipientAgent } from "../client/review-send";
+import { pageImageKey, type ReviewDraft } from "../client/review-draft";
+import { formatReview } from "../client/review-message";
+import { defaultRecipient, prepareReviewSend, recipientStatusLabel, reviewRecipients, selectedRecipientId, sendReview, type RecipientAgent } from "../client/review-send";
 
 const agent = (id: string, overrides: Partial<RecipientAgent> = {}): RecipientAgent => ({
   id,
@@ -17,6 +19,7 @@ function fakeAgents(snapshot: RecipientAgent | null, send = vi.fn(async () => {}
   return { agents: { ref: vi.fn(() => ({ refresh, send })) }, refresh, send };
 }
 
+const messageId = "review-123";
 const message = { text: "Review notes", images: [{ data: "AAAA", mimeType: "image/png" }] };
 
 describe("review recipients", () => {
@@ -81,33 +84,72 @@ describe("review recipients", () => {
 describe("send review", () => {
   it("sends text and images to an idle agent without the interrupt default", async () => {
     const fake = fakeAgents(agent("a"));
-    await expect(sendReview(fake.agents, "a", message)).resolves.toEqual({ status: "sent" });
+    await expect(sendReview(fake.agents, "a", message, messageId)).resolves.toEqual({ status: "sent" });
     expect(fake.agents.ref).toHaveBeenCalledWith("a");
-    expect(fake.send).toHaveBeenCalledWith("Review notes", { activeTurnBehavior: "steer", images: message.images });
+    expect(fake.send).toHaveBeenCalledWith("Review notes", { messageId, activeTurnBehavior: "steer", images: message.images });
   });
 
   it("omits images when none are attached", async () => {
     const fake = fakeAgents(agent("a"));
-    await sendReview(fake.agents, "a", { text: "Plain", images: [] });
-    expect(fake.send).toHaveBeenCalledWith("Plain", { activeTurnBehavior: "steer" });
+    await sendReview(fake.agents, "a", { text: "Plain", images: [] }, messageId);
+    expect(fake.send).toHaveBeenCalledWith("Plain", { messageId, activeTurnBehavior: "steer" });
   });
 
   it("checks the agent again at submission and does not send to one that became busy", async () => {
     const fake = fakeAgents(agent("a", { status: "running" }));
-    await expect(sendReview(fake.agents, "a", message)).resolves.toEqual({ status: "busy", label: "Busy" });
+    await expect(sendReview(fake.agents, "a", message, messageId)).resolves.toEqual({ status: "busy", label: "Busy" });
     expect(fake.refresh).toHaveBeenCalled();
     expect(fake.send).not.toHaveBeenCalled();
   });
 
   it("reports an agent that no longer exists or was archived", async () => {
-    expect(await sendReview(fakeAgents(null).agents, "a", message)).toEqual({ status: "missing" });
+    expect(await sendReview(fakeAgents(null).agents, "a", message, messageId)).toEqual({ status: "missing" });
     const archived = fakeAgents(agent("a", { archivedAt: "2026-10-17T09:00:00.000Z" }));
-    expect(await sendReview(archived.agents, "a", message)).toEqual({ status: "missing" });
+    expect(await sendReview(archived.agents, "a", message, messageId)).toEqual({ status: "missing" });
     expect(archived.send).not.toHaveBeenCalled();
   });
 
   it("lets a rejected send fail so the caller keeps the draft", async () => {
     const fake = fakeAgents(agent("a"), vi.fn(async () => { throw new Error("sendAgentMessage rejected"); }));
-    await expect(sendReview(fake.agents, "a", message)).rejects.toThrow("sendAgentMessage rejected");
+    await expect(sendReview(fake.agents, "a", message, messageId)).rejects.toThrow("sendAgentMessage rejected");
+  });
+});
+
+describe("retry identity", () => {
+  const note = { id: "note-1", path: "report.pdf", revision: "r1", page: 0, text: "Check legend" };
+  const image = { mimeType: "image/png" as const, data: "AAAA", width: 4, height: 4 };
+  const key = pageImageKey(note);
+  const draft: ReviewDraft = { notes: [note], images: { [key]: image } };
+
+  it("retries with the original message ID, text and image bytes after preview metadata changes", async () => {
+    const firstMessage = formatReview(draft, () => "r1", () => "Pin before");
+    const first = prepareReviewSend("a", draft, firstMessage);
+    const changedPreview = formatReview(draft, () => "r2", () => "Pin after");
+    expect(changedPreview.text).not.toBe(first.text);
+    const retry = prepareReviewSend("a", draft, changedPreview, first);
+    expect(retry).toBe(first);
+    expect(first.messageId).toMatch(/^review-[0-9a-f]{24}$/);
+    const fake = fakeAgents(agent("a"));
+    await sendReview(fake.agents, "a", first, first.messageId);
+    await sendReview(fake.agents, "a", retry, retry.messageId);
+    expect(fake.refresh).toHaveBeenCalledTimes(2);
+    expect(fake.send.mock.calls).toEqual([
+      [firstMessage.text, { messageId: first.messageId, activeTurnBehavior: "steer", images: firstMessage.images }],
+      [firstMessage.text, { messageId: first.messageId, activeTurnBehavior: "steer", images: firstMessage.images }],
+    ]);
+  });
+
+  it("assigns a new message ID after changing the recipient, note set, note text or image bytes", () => {
+    const format = (input: ReviewDraft) => formatReview(input, () => "r1");
+    const first = prepareReviewSend("a", draft, format(draft));
+    expect(prepareReviewSend("b", draft, format(draft), first).messageId).not.toBe(first.messageId);
+    for (const changed of [
+      { ...draft, notes: [{ ...note, id: "note-2" }] },
+      { ...draft, notes: [{ ...note, text: "Revised text" }] },
+      { ...draft, images: { [key]: { ...image, data: "AAAB" } } },
+      { ...draft, images: {} },
+    ]) {
+      expect(prepareReviewSend("a", changed, format(changed), first).messageId).not.toBe(first.messageId);
+    }
   });
 });

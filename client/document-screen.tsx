@@ -26,7 +26,7 @@ import { hostOpensFiles, openHostScreen } from "./host-client";
 import { documentScreen } from "./recent";
 import { parseSiblings, type SiblingPosition, siblingPosition } from "./siblings";
 import { emptyNotePage, reviewDrafts, reviewScope, reviewUnit, useReviewDraft } from "./review-draft";
-import { NoteComposer, reviewScreen } from "./review-note";
+import { NoteComposer, reviewScreen, useRestoredReviewToast } from "./review-note";
 import { OpenChooser } from "./open-chooser";
 
 // The Documents panel, a Paseo file tab and the standalone screen pass their own opener, so stepping
@@ -194,7 +194,13 @@ function DocumentBody({ reviewScope: scope, stepper, besideChat, ...props }: Par
     return kept && reviewUnit(kept) === unit && (props.document.kind === "pdf" || props.document.kind === "pptx") ? kept.page : null;
   });
   const shownRevision = useRef(props.document.revision);
-  const draft = useReviewDraft(scope);
+  const { draft, hydrated } = useReviewDraft(scope);
+  useRestoredReviewToast(scope, hydrated);
+  useEffect(() => {
+    if (!hydrated || (props.document.kind !== "pdf" && props.document.kind !== "pptx")) return;
+    const kept = reviewDrafts.composing(scope, props.path);
+    if (kept && reviewUnit(kept) === unit) setNotePage((page) => page ?? kept.page);
+  }, [scope, hydrated, props.path, props.document.kind, unit]);
   const marks = useViewerMarks(props.workspaceId, props.path);
   useOpenedMark(props.workspaceId, props.path, props.document.revision);
   const review = reviewStatus(marks.review, props.document.revision);
@@ -246,7 +252,7 @@ function DocumentBody({ reviewScope: scope, stepper, besideChat, ...props }: Par
     </View>
     {overflow && moreOpen ? <View style={[props.styles.toolbar, { flexWrap: "wrap", rowGap: 4 }]} accessibilityLabel="More actions">{tools}</View> : null}
     {props.compact && !overflow && stepper ? <View style={props.styles.toolbar}>{stepper}</View> : null}
-    {notePage !== null ? <NoteComposer key={notePage} scope={scope} workspaceId={props.workspaceId} path={props.path} revision={props.document.revision}
+    {notePage !== null ? <NoteComposer key={`${notePage}:${hydrated}`} scope={scope} workspaceId={props.workspaceId} path={props.path} revision={props.document.revision}
       page={notePage} unit={unit} password={props.password} draft={draft} theme={props.theme} styles={props.styles} onClose={() => setNotePage(null)} /> : null}
     {finding ? <FindPanel key={props.document.revision} workspaceId={props.workspaceId} path={props.path} password={props.password}
       revision={props.document.revision} pageLabel={props.document.kind === "pptx" ? "Slide" : "Page"} theme={props.theme} styles={props.styles} onNavigate={setNavigation}
