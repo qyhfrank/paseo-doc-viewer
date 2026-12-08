@@ -63,6 +63,103 @@ function setup() {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe("viewer state outbox", () => {
+  it("keeps edits from two offline windows after reload, even before either gets a storage event", () => {
+    const localStorage = webStorage();
+    const first = createViewerStateOutbox("shared", { localStorage });
+    const second = createViewerStateOutbox("shared", { localStorage });
+    const wide = { kind: "documents-view", layout: "wide", view: "details" } as const;
+    const compact = { kind: "documents-view", layout: "compact", view: "previews" } as const;
+    first.enqueue(wide);
+    second.enqueue(compact);
+    const reloaded = createViewerStateOutbox("shared", { localStorage });
+    expect([...reloaded.getSnapshot().values()]).toEqual([wide, compact]);
+  });
+
+  it("pulls sibling edits and settlements into memory without restoring a settled edit", async () => {
+    const localStorage = webStorage();
+    const window = new EventTarget();
+    const storageKey = "paseo-doc-viewer:outbox:v1:shared";
+    const notify = (key = storageKey) => window.dispatchEvent(Object.assign(new Event("storage"), { key, storageArea: localStorage }));
+    const first = createViewerStateOutbox("shared", { localStorage, window });
+    const second = createViewerStateOutbox("shared", { localStorage });
+    const wide = { kind: "documents-view", layout: "wide", view: "details" } as const;
+    const compact = { kind: "documents-view", layout: "compact", view: "previews" } as const;
+    const changed = vi.fn();
+    first.subscribe(changed);
+    second.enqueue(wide);
+    notify("unrelated-key");
+    expect(changed).not.toHaveBeenCalled();
+    notify();
+    expect([...first.getSnapshot().values()]).toEqual([wide]);
+    const received = first.getSnapshot();
+    notify();
+    expect(first.getSnapshot()).toBe(received);
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    const send = vi.fn().mockResolvedValue(undefined);
+    second.connect({ send, reject: vi.fn() });
+    await second.flush();
+    expect(send).toHaveBeenCalledExactlyOnceWith(wide);
+    expect(localStorage.getItem(storageKey)).toBeNull();
+    first.enqueue(compact);
+    notify();
+    expect([...first.getSnapshot().values()]).toEqual([compact]);
+    expect([...createViewerStateOutbox("shared", { localStorage }).getSnapshot().values()]).toEqual([compact]);
+  });
+
+  it("keeps the newer sibling mutation for a shared coalescing key", () => {
+    vi.useFakeTimers();
+    const localStorage = webStorage();
+    const first = createViewerStateOutbox("shared", { localStorage });
+    const second = createViewerStateOutbox("shared", { localStorage });
+    const newer = { kind: "documents-view", layout: "wide", view: "details" } as const;
+    const older = { kind: "documents-view", layout: "wide", view: "list" } as const;
+    vi.setSystemTime(200);
+    first.enqueue(newer);
+    vi.setSystemTime(100);
+    second.enqueue(older);
+    expect([...second.getSnapshot().values()]).toEqual([newer]);
+    expect([...createViewerStateOutbox("shared", { localStorage }).getSnapshot().values()]).toEqual([newer]);
+  });
+
+  it("remembers a locally settled ID when storage temporarily refuses its removal", async () => {
+    const localStorage = webStorage();
+    const window = new EventTarget();
+    const storageKey = "paseo-doc-viewer:outbox:v1:shared";
+    const first = createViewerStateOutbox("shared", { localStorage, window });
+    const second = createViewerStateOutbox("shared", { localStorage });
+    const wide = { kind: "documents-view", layout: "wide", view: "details" } as const;
+    const compact = { kind: "documents-view", layout: "compact", view: "previews" } as const;
+    first.enqueue(wide);
+    vi.spyOn(localStorage, "removeItem").mockImplementationOnce(() => { throw new Error("Storage blocked"); });
+    const send = vi.fn().mockResolvedValue(undefined);
+    const disconnect = first.connect({ send, reject: vi.fn() });
+    await first.flush();
+    disconnect();
+    expect(send).toHaveBeenCalledExactlyOnceWith(wide);
+    expect(localStorage.getItem(storageKey)).not.toBeNull();
+
+    second.enqueue(compact);
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: storageKey, storageArea: localStorage }));
+    expect([...first.getSnapshot().values()]).toEqual([compact]);
+    const replacement = { ...wide, view: "tree" } as const;
+    first.enqueue(replacement);
+    expect([...createViewerStateOutbox("shared", { localStorage }).getSnapshot().values()]).toEqual([compact, replacement]);
+  });
+
+  it("replays preexisting queues without entry metadata", async () => {
+    const localStorage = webStorage();
+    const storageKey = "paseo-doc-viewer:outbox:v1:shared";
+    const legacy = { kind: "opened", ...doc, revision: "r1" } as const;
+    localStorage.setItem(storageKey, JSON.stringify([legacy]));
+    const outbox = createViewerStateOutbox("shared", { localStorage });
+    const send = vi.fn().mockResolvedValue(undefined);
+    outbox.connect({ send, reject: vi.fn() });
+    await outbox.flush();
+    expect(send).toHaveBeenCalledExactlyOnceWith(legacy);
+    expect(localStorage.getItem(storageKey)).toBeNull();
+  });
+
   it("recovers a coalesced position before its debounce expires and rejects an older offline write", async () => {
     const { root, store, directory, transport, writes } = setup();
     const localStorage = webStorage();

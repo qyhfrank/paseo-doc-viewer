@@ -108,12 +108,12 @@ export class ViewerStateStore {
   }
 
   // Applies one change to a document's record inside the queue; a record left empty is removed.
-  update(key: string, change: (current: Entry | null) => Entry | undefined): Promise<Entry | null | undefined> {
+  update(key: string, change: (current: Entry | null) => Entry | undefined | Promise<Entry | undefined>): Promise<Entry | null | undefined> {
     return this.queue(() => this.locked(async () => {
       const data = await this.load();
       const existing = data.entries[key];
       const { touched: _touched, ...current } = existing ?? { touched: 0 };
-      const changed = change(existing ? current : null);
+      const changed = await change(existing ? current : null);
       if (changed === undefined) return undefined;
       const next = record.parse({ ...changed, touched: Date.now() });
       // A cleared position still needs its timestamp to reject an older offline write.
@@ -239,12 +239,19 @@ export async function readViewerState(store: ViewerStateStore, root: string, pat
 
 // Marks only the revision the user was shown; if the file has moved on, the earlier mark stays.
 export async function markReviewed(store: ViewerStateStore, root: string, path: string, revision: string | null) {
-  const target = await resolveInside(root, path);
-  const current = revisionOf(await stat(target));
   const key = await store.key(root, path);
-  if (revision !== null && revision !== current) return { review: (await store.read(key))?.review ?? null, revision: current };
-  const saved = await store.update(key, (existing) => ({ ...existing, review: revision === null ? undefined : { revision, at: Date.now() } }));
-  return { review: saved?.review ?? null, revision: current };
+  let result!: { review: NonNullable<Entry["review"]> | null; revision: string };
+  await store.update(key, async (existing) => {
+    const current = revisionOf(await stat(await resolveInside(root, path)));
+    if (revision !== null && revision !== current) {
+      result = { review: existing?.review ?? null, revision: current };
+      return undefined;
+    }
+    const review = revision === null ? null : { revision, at: Date.now() };
+    result = { review, revision: current };
+    return { ...existing, review: review ?? undefined };
+  });
+  return result;
 }
 
 // Records the revision the viewer showed on opening, if the file still has it. Returns whether the

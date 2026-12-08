@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { markOpened, openedRevisions, stateDirectory, ViewerStateStore } from "../server/viewer-state";
+import { markOpened, markReviewed, openedRevisions, readViewerState, stateDirectory, ViewerStateStore } from "../server/viewer-state";
 import { revisionOf } from "../server/revision";
 import { zoomFor } from "../shared/viewer-state";
 import { workspace } from "./helpers";
@@ -136,6 +136,39 @@ describe("durable viewer positions", () => {
 });
 
 describe("opened and review marks", () => {
+  it("reports a revision change when an older review request reaches the lock after another store reviews the edit", async () => {
+    const directory = workspace();
+    const path = "report.pdf";
+    const root = workspace({ [path]: "original" });
+    const file = join(root, path);
+    const oldRevision = revisionOf(statSync(file));
+    const older = new ViewerStateStore(directory);
+    const newer = new ViewerStateStore(directory);
+    await markReviewed(older, root, path, oldRevision);
+
+    const update = older.update.bind(older);
+    let enterLock!: () => void;
+    const paused = new Promise<void>((resolve) => { enterLock = resolve; });
+    const waiting = vi.spyOn(older, "update").mockImplementationOnce(async (key, change) => {
+      await paused;
+      return update(key, change);
+    });
+    const stale = markReviewed(older, root, path, oldRevision);
+    try {
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalledOnce());
+      writeFileSync(file, "edited report");
+      const newRevision = revisionOf(statSync(file));
+      const reviewed = await markReviewed(newer, root, path, newRevision);
+      expect(reviewed.review?.revision).toBe(newRevision);
+      enterLock();
+      expect(await stale).toEqual(reviewed);
+      expect((await readViewerState(new ViewerStateStore(directory), root, path)).review).toEqual(reviewed.review);
+    } finally {
+      enterLock();
+      await stale;
+    }
+  });
+
   it("reads positions.json again only after a write, by this daemon or another", async () => {
     const directory = workspace();
     const root = workspace({ "a.pdf": "a", "b.pdf": "b" });

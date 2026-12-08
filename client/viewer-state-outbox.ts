@@ -19,6 +19,12 @@ const operationSchema = z.discriminatedUnion("kind", [
 export type ViewerStateOperation = z.infer<typeof operationSchema>;
 type Position = Extract<ViewerStateOperation, { kind: "position" }>;
 type Snapshot = ReadonlyMap<string, ViewerStateOperation>;
+type PendingEntry = { id: string; timestamp: number; op: ViewerStateOperation; readyAt: number };
+type Queue = Map<string, PendingEntry>;
+const storedOperation = operationSchema.and(z.object({
+  queueId: z.string().optional(),
+  queuedAt: z.number().nonnegative().optional(),
+}));
 
 export const VIEW_QUERY_KEY = ["documents-view.read"] as const;
 export type DocumentsViewCache = { views: DocumentViews; confirmed?: DocumentViews };
@@ -43,25 +49,37 @@ interface Storage {
   removeItem(key: string): void;
 }
 interface EventSource {
-  addEventListener(event: string, listener: () => void): void;
-  removeEventListener(event: string, listener: () => void): void;
+  addEventListener(event: string, listener: (event: Event) => void): void;
+  removeEventListener(event: string, listener: (event: Event) => void): void;
 }
 type Environment = { localStorage?: Storage; window?: EventSource; document?: EventSource & { visibilityState: string } };
 
-function load(environment: Environment, key: string): Map<string, ViewerStateOperation> {
-  const result = new Map<string, ViewerStateOperation>();
+function webStorage(environment: Environment): Storage | undefined {
+  try { return environment.localStorage; } catch { return undefined; }
+}
+
+function operationTimestamp(op: ViewerStateOperation): number | undefined {
+  if (op.kind === "position") return op.updatedAt;
+  if (op.kind === "review") return op.at;
+  return undefined;
+}
+
+function load(storage: Storage | undefined, key: string): Queue | null | undefined {
+  if (!storage) return undefined;
+  let text: string | null;
+  try { text = storage.getItem(key); } catch { return undefined; }
+  const result: Queue = new Map();
+  if (text === null) return result;
   let values: unknown;
-  try {
-    const text = environment.localStorage?.getItem(key);
-    if (text) values = JSON.parse(text);
-  } catch {
-    // Restricted storage and a damaged queue both leave the in-memory outbox available.
-  }
-  if (Array.isArray(values)) {
-    for (const value of values) {
-      const op = operationSchema.safeParse(value);
-      if (op.success) result.set(keyOf(op.data), op.data);
-    }
+  try { values = JSON.parse(text); } catch { return null; }
+  if (!Array.isArray(values)) return null;
+  for (const value of values) {
+    const parsed = storedOperation.safeParse(value);
+    if (!parsed.success) continue;
+    const { queueId, queuedAt, ...op } = parsed.data;
+    // Queues written before entry IDs used the operation itself as the entire record.
+    const id = queueId ?? `legacy:${JSON.stringify(op)}`;
+    result.set(keyOf(op), { id, timestamp: queuedAt ?? operationTimestamp(op) ?? 0, op, readyAt: 0 });
   }
   return result;
 }
@@ -74,23 +92,54 @@ type Transport = {
 
 export function createViewerStateOutbox(hostId = "default", environment = globalThis as unknown as Environment) {
   const storageKey = `paseo-doc-viewer:outbox:v1:${hostId}`;
-  let snapshot: Snapshot = load(environment, storageKey);
+  const storage = webStorage(environment);
+  const writerId = Math.random().toString(36).slice(2);
+  let sequence = 0;
+  let persisted = load(storage, storageKey);
+  let pending: Queue = persisted ?? new Map();
+  let snapshot: Snapshot = new Map([...pending].map(([key, entry]) => [key, entry.op]));
   const listeners = new Set<() => void>();
-  const deferredUntil = new Map<string, number>();
+  const dropped = new Set<string>();
   let transport: Transport | undefined;
   let running: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let retryAt = 0;
   let retryDelay = 500;
 
-  function publish(next: Map<string, ViewerStateOperation>) {
-    snapshot = next;
-    try {
-      if (next.size) environment.localStorage?.setItem(storageKey, JSON.stringify([...next.values()]));
-      else environment.localStorage?.removeItem(storageKey);
-    } catch {
-      // Storage can be disabled or full. Keep the pending operations in memory.
+  function sync(change?: (next: Queue) => boolean) {
+    const stored = load(storage, storageKey);
+    const next = new Map(stored ?? pending);
+    if (stored) {
+      for (const [key, entry] of stored) {
+        const local = pending.get(key);
+        if (dropped.has(entry.id)) next.delete(key);
+        else if (local?.id === entry.id) next.set(key, local);
+      }
+      for (const [key, local] of pending) {
+        const remote = next.get(key);
+        // A previously persisted entry missing from disk has already been removed by a sibling.
+        if (remote ? local.timestamp > remote.timestamp : persisted?.get(key)?.id !== local.id) {
+          next.set(key, local);
+        }
+      }
+      persisted = stored;
     }
+    if (change?.(next) && storage && stored !== undefined) {
+      try {
+        if (next.size) {
+          storage.setItem(storageKey, JSON.stringify([...next.values()].map(({ id, timestamp, op }) => ({
+            ...op, queueId: id, queuedAt: timestamp,
+          }))));
+        } else storage.removeItem(storageKey);
+        persisted = next;
+        dropped.clear();
+      } catch {
+        // Keep unpersisted edits and removals in memory until storage can be written again.
+      }
+    }
+    if (next.size === pending.size && [...next].every(([key, entry]) => pending.get(key) === entry)) return;
+    pending = next;
+    snapshot = new Map([...next].map(([key, entry]) => [key, entry.op]));
     for (const listener of listeners) listener();
   }
 
@@ -103,19 +152,20 @@ export function createViewerStateOutbox(hostId = "default", environment = global
     stopTimer();
     if (running || !transport || !snapshot.size) return;
     let readyAt = Infinity;
-    for (const key of snapshot.keys()) readyAt = Math.min(readyAt, deferredUntil.get(key) ?? 0);
+    for (const entry of pending.values()) readyAt = Math.min(readyAt, entry.readyAt);
     const delay = Math.max(readyAt, retryAt) - Date.now();
     if (delay <= 0) void flush();
     else timer = setTimeout(() => void flush(), delay);
   }
 
   async function drain() {
+    sync();
     while (transport && Date.now() >= retryAt) {
-      const ready = [...snapshot].filter(([key]) => (deferredUntil.get(key) ?? 0) <= Date.now());
+      const ready = [...pending].filter(([, entry]) => entry.readyAt <= Date.now());
       // A queued removal can free room for an addition even if coalescing reordered the two.
-      const entry = ready.find(([, op]) => op.kind === "pin" && op.pin === null) ?? ready[0];
-      if (!entry) return;
-      const [key, op] = entry;
+      const readyEntry = ready.find(([, { op }]) => op.kind === "pin" && op.pin === null) ?? ready[0];
+      if (!readyEntry) return;
+      const [key, { id, op }] = readyEntry;
       const connection = transport;
       let reconcile: Reconcile | void;
       try {
@@ -132,14 +182,14 @@ export function createViewerStateOutbox(hostId = "default", environment = global
       }
       if (transport !== connection) continue;
       retryDelay = 500;
-      const latest = snapshot.get(key) === op;
+      let latest = false;
+      sync((next) => {
+        latest = next.get(key)?.id === id;
+        if (storage) dropped.add(id);
+        if (latest) next.delete(key);
+        return true;
+      });
       reconcile?.(latest);
-      if (snapshot.get(key) === op) {
-        const next = new Map(snapshot);
-        next.delete(key);
-        deferredUntil.delete(key);
-        publish(next);
-      }
     }
   }
 
@@ -155,8 +205,16 @@ export function createViewerStateOutbox(hostId = "default", environment = global
 
   function wake() {
     retryAt = 0;
+    sync();
     schedule();
   }
+
+  if (storage) environment.window?.addEventListener?.("storage", (event) => {
+    const { key, storageArea } = event as Event & { key: string | null; storageArea: Storage | null };
+    if (storageArea !== storage || (key !== storageKey && key !== null)) return;
+    sync();
+    schedule();
+  });
 
   return {
     getSnapshot: () => snapshot,
@@ -166,17 +224,23 @@ export function createViewerStateOutbox(hostId = "default", environment = global
     },
     enqueue(op: ViewerStateOperation, delay = 0) {
       const key = keyOf(op);
-      const previous = snapshot.get(key);
-      if (op.kind === "position" && previous?.kind === "position") {
-        if (previous.updatedAt > op.updatedAt) return;
-        if (op.position) op = { ...op, position: mergeZooms(previous.position ?? undefined, op.position) };
-      }
-      deferredUntil.set(key, Date.now() + delay);
-      publish(new Map(snapshot).set(key, op));
+      const now = Date.now();
+      const timestamp = operationTimestamp(op) ?? now;
+      sync((next) => {
+        const previous = next.get(key);
+        if (previous && previous.timestamp > timestamp) return false;
+        if (op.kind === "position" && op.position && previous?.op.kind === "position") {
+          op = { ...op, position: mergeZooms(previous.op.position ?? undefined, op.position) };
+        }
+        if (storage && previous) dropped.add(previous.id);
+        next.set(key, { id: `${writerId}:${++sequence}`, timestamp, op, readyAt: now + delay });
+        return true;
+      });
       schedule();
     },
     expeditePosition(workspaceId: string, path: string) {
-      deferredUntil.delete(operationKey("position", workspaceId, path));
+      const entry = pending.get(operationKey("position", workspaceId, path));
+      if (entry) entry.readyAt = 0;
       schedule();
     },
     connect(next: Transport) {
