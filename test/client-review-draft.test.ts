@@ -317,10 +317,10 @@ describe("review draft persistence", () => {
     expect((await persistence.load(scope))?.scope.notes[0]?.text).toBe("Last");
   });
 
-  it("uses the v2 global key", () => {
+  it("uses the v3 global key", () => {
     const global = {};
     const drafts = sharedReviewDrafts(global);
-    expect(Object.getOwnPropertySymbols(global)).toEqual([Symbol.for("paseo-doc-viewer/review-drafts/v2")]);
+    expect(Object.getOwnPropertySymbols(global)).toEqual([Symbol.for("paseo-doc-viewer/review-drafts/v3")]);
     expect(sharedReviewDrafts(global)).toBe(drafts);
   });
 });

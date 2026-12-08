@@ -5,7 +5,7 @@ import type { PluginFileEvent, PluginFilePanelContribution } from "@getpaseo/plu
 import { createDocumentsPanel } from "../../client/documents-panel";
 import { addFilePanel, FILE_PANEL_EXTENSIONS } from "../../client/file-panel";
 import { FilePanelReader } from "../../client/file-panel-reader";
-import { setHostClient } from "../../client/host-client";
+import { setHostClient, type PluginHostLike } from "../../client/host-client";
 import { createDocumentRouting } from "../../client/open-target";
 import { createPanelReader } from "../../client/panel-reader";
 import { ReviewScreen } from "../../client/review-screen";
@@ -33,6 +33,21 @@ const agents = [
 ];
 const sent: unknown[] = [];
 (window as any).__sentReviews = sent;
+type HostStatus = ReturnType<PluginHostLike["getStatus"]>;
+let hostStatus: HostStatus = "online";
+const hostListeners = new Set<(status: HostStatus) => void>();
+const reviewHost: PluginHostLike | undefined = new URLSearchParams(location.search).has("reviewHost") ? {
+  id: "test-host",
+  getStatus: () => hostStatus,
+  subscribeStatus(listener) {
+    hostListeners.add(listener);
+    return () => { hostListeners.delete(listener); };
+  },
+} : undefined;
+(window as any).__setReviewHostStatus = (status: HostStatus) => {
+  hostStatus = status;
+  for (const listener of hostListeners) listener(status);
+};
 // Replaces the agent, so the next agent list poll sees a changed entry.
 (window as any).__setAgentStatus = (id: string, status: string) => {
   const index = agents.findIndex((each) => each.id === id);
@@ -135,7 +150,7 @@ function App() {
     setHostClient((hostOpenFile ? { openScreen, openFile: hostOpenFile } : { openScreen }) as any);
     return () => setHostClient(null);
   }, []);
-  const props = { host: {} as any, theme: theme as any, layout: { compact } as any, navigation: {
+  const props = { host: (reviewHost ?? {}) as any, theme: theme as any, layout: { compact } as any, navigation: {
     openAgent: ({ agentId }: { agentId: string }) => { (window as any).__openedAgent = agentId; },
     ...(hostOpenFile ? { openFile: hostOpenFile } : {}),
   } as any };
@@ -152,7 +167,7 @@ function App() {
       : screen === "checkout-card"
       ? <div aria-label="Turn card frame" style={{ width: "100%" }}>{checkoutDocs ? <TurnCard {...props} agentId="docs" timestamp={new Date(0)} item={{ type: "plugin", kind: "turn-docs", version: 2, data: checkoutDocs } as any} /> : null}</div>
       : screen === "review"
-      ? <ReviewScreen {...props} params={{ workspaceId: "workspace" }} />
+      ? <ReviewScreen {...props} reviewHost={reviewHost} params={{ workspaceId: "workspace" }} />
       : browsing ? <Panel context="workspace" workspaceId="workspace" theme={theme as any} layout={{ compact } as any} navigation={props.navigation} {...({} as any)} />
       : opened ? <StandaloneDocumentScreen key={siblings ? "turn-card" : path} {...props} params={siblings ? { workspaceId: "workspace", path, siblings } : { workspaceId: "workspace", path }} /> : null}</main>
   </QueryClientProvider>;

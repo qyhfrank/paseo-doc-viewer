@@ -9,17 +9,20 @@ import { createDocumentsPanel } from "./client/documents-panel";
 import { addFilePanel } from "./client/file-panel";
 import { FilePanelReader } from "./client/file-panel-reader";
 import { addDocumentsHeaderButtons } from "./client/header-button";
-import { openFileOf, setHostClient } from "./client/host-client";
+import { hostOf, openFileOf, setHostClient, storageOf } from "./client/host-client";
 import { DOCUMENT_SCREEN_ID, DOCUMENTS_PANEL_ID, openByPath, openMostRecent, SETTINGS_SCREEN_ID } from "./client/recent";
 import { REVIEW_SCREEN_ID, reviewScreen } from "./client/review-note";
+import { reviewDrafts } from "./client/review-draft";
 import { ReviewScreen } from "./client/review-screen";
 import { ViewerSettings } from "./client/settings-screen";
-import { startViewerStateOutbox, wakeOnRpcSuccess } from "./client/viewer-state-outbox";
+import { startViewerStateOutbox, viewerStateOutbox, wakeOnRpcSuccess } from "./client/viewer-state-outbox";
 import { createTurnDocsCard, legacyTurnDocsCard } from "./client/turn-docs-card";
 import { TURN_DOCS_KIND, turnDocsSchema, turnDocsV1Schema } from "./shared/turn-docs";
 
 export default function contribute(client: PluginClientContext) {
   setHostClient(client);
+  const host = hostOf(client);
+  const storage = storageOf(client);
   const rpc = wakeOnRpcSuccess(client.rpc.bind(client));
   const reader = createPanelReader();
   const { openDocument, showDocuments, showBesideChat } = createDocumentRouting({
@@ -30,7 +33,9 @@ export default function contribute(client: PluginClientContext) {
     windowWidth: () => Dimensions.get("window").width,
   }, reader);
   const cleanups = [
-    startViewerStateOutbox(),
+    startViewerStateOutbox(undefined, host?.id),
+    ...(host ? [viewerStateOutbox(host.id).bind(storage, host)] : []),
+    ...(host && storage ? [reviewDrafts.bindStorage(host.id, storage)] : []),
     client.addScreen({ id: DOCUMENT_SCREEN_ID, title: documentTitle, Component: createDocumentScreen(showBesideChat) }),
     client.addCommandCenterItem({
       id: "open-recent-document",
@@ -63,7 +68,7 @@ export default function contribute(client: PluginClientContext) {
       onSubmit: (context) => openByPath({ ...context, rpc: wakeOnRpcSuccess(context.rpc), openScreen: openDocument, openPanel: () => showDocuments(context.workspace.id) }),
     }),
     addDocumentsHeaderButtons({ ...client, rpc }, showDocuments),
-    client.addScreen({ id: REVIEW_SCREEN_ID, title: "Review notes", Component: ReviewScreen }),
+    client.addScreen({ id: REVIEW_SCREEN_ID, title: "Review notes", Component: (props) => <ReviewScreen {...props} reviewHost={host} /> }),
     client.addCommandCenterItem({
       id: "show-review-notes",
       title: "Show review notes",

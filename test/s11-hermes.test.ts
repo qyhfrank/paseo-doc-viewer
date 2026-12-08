@@ -69,7 +69,12 @@ function hostRequire(name) {
   return host[name];
 }
 var evaluate = globalThis.eval;
+var browserGlobals = ["window", "document", "indexedDB", "localStorage"];
+browserGlobals.forEach(function (key) {
+  Object.defineProperty(globalThis, key, { configurable: true, get: function () { throw new Error("Module load accessed " + key); } });
+});
 var setup = evaluate(${JSON.stringify(bundle)})(hostRequire)["default"];
+browserGlobals.forEach(function (key) { delete globalThis[key]; });
 var registered = { screen: [], cc: [], panel: [], filePanel: [], slash: [], timeline: [], settings: [], header: [] };
 function record(kind) { return function (c) { registered[kind].push(c); return noop; }; }
 var subscription = { subscribe: function (observer) { observer.snapshot({ entries: [{ id: "ws" }] }); return noop; }, release: function () { return Promise.resolve(); } };

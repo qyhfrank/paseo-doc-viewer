@@ -45,15 +45,15 @@ export function NoteComposer({ scope, workspaceId, path, revision, page, unit = 
   const toast = useToast();
   const attachPage = useAttachPage(workspaceId);
   // The note refers to the revision on screen when its text was started, not when the editor opened.
-  const [pinned, setPinned] = useState<string | null>(() => {
-    const kept = reviewDrafts.composing(scope, path);
-    return kept?.page === page && reviewUnit(kept) === unit && kept.text.trim() ? kept.revision : null;
-  });
+  const kept = reviewDrafts.composing(scope, path);
+  const composing = kept?.page === page && reviewUnit(kept) === unit ? kept : undefined;
+  const [pinned, setPinned] = useState<string | null>(composing?.revision ?? null);
+  const [text, setText] = useState(composing?.text ?? "");
+  useEffect(() => {
+    setPinned(composing?.revision ?? null);
+    setText(composing?.text ?? "");
+  }, [composing]);
   const anchorRevision = pinned ?? revision;
-  const [text, setText] = useState(() => {
-    const kept = reviewDrafts.composing(scope, path);
-    return kept?.page === page && reviewUnit(kept) === unit ? kept.text : "";
-  });
   const restored = reviewDrafts.wasComposingRestored(scope, path);
   const type = (value: string) => {
     const anchor = value.trim() ? anchorRevision : null;

@@ -1,4 +1,5 @@
 import type { PluginClientContext, PluginOpenScreenInput } from "@getpaseo/plugin/client";
+import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import type { HostPlayAudio } from "./media";
 
 let hostClient: PluginClientContext | null = null;
@@ -33,6 +34,45 @@ export type HostOpenFile = (input: HostOpenFileInput) => void;
 export function openFileOf(holder: unknown): HostOpenFile | null {
   const open = (holder as { openFile?: unknown } | null | undefined)?.openFile;
   return typeof open === "function" ? (open as HostOpenFile).bind(holder) : null;
+}
+
+interface StorageEntry {
+  readonly value: JsonValue;
+  readonly revision: string;
+}
+
+export interface PluginStorageTransactionLike {
+  get(key: string): StorageEntry | null;
+  set(key: string, value: JsonValue): void;
+  remove(key: string): void;
+}
+
+export interface PluginStorageLike {
+  get(key: string): Promise<StorageEntry | null>;
+  transaction<T>(keys: readonly string[], mutate: (tx: PluginStorageTransactionLike) => T): Promise<T>;
+  subscribe(listener: (change: { keys: readonly string[]; origin: "local" | "external" }) => void): () => void;
+}
+
+type HostStatus = "idle" | "connecting" | "online" | "offline" | "error";
+
+export interface PluginHostLike {
+  readonly id: string;
+  getStatus(): HostStatus;
+  subscribeStatus(listener: (status: HostStatus) => void): () => void;
+}
+
+// COMPAT(pluginClientStorage): optional until the minimum SDK exposes device-local plugin storage.
+export function storageOf(client: unknown): PluginStorageLike | null {
+  const storage = (client as { storage?: Partial<PluginStorageLike> } | null | undefined)?.storage;
+  return typeof storage?.get === "function" && typeof storage.transaction === "function" &&
+    typeof storage.subscribe === "function" ? storage as PluginStorageLike : null;
+}
+
+// COMPAT(pluginClientHost): older hosts rely on RPC results to detect disconnection.
+export function hostOf(client: unknown): PluginHostLike | null {
+  const host = (client as { host?: Partial<PluginHostLike> } | null | undefined)?.host;
+  return typeof host?.id === "string" && typeof host.getStatus === "function" &&
+    typeof host.subscribeStatus === "function" ? host as PluginHostLike : null;
 }
 
 // The app either has openFile or not, whichever host a plugin client belongs to, so any client answers.

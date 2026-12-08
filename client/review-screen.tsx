@@ -2,12 +2,13 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginScreenProps, usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { copyText, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { useQueries, useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { errorText } from "../shared/errors";
 import { REVIEW_MAX_NOTE_CHARS } from "../shared/limits";
 import { docOpenRpc, viewerStateReadRpc } from "../shared/rpc";
 import { baseName, humanSize } from "./format";
+import type { PluginHostLike } from "./host-client";
 import { documentQueryOptions, viewerMarksQueryKey } from "./queries";
 import { noteLocation, pageImageKey, reviewDrafts, reviewScope, reviewUnit, type ReviewNote, useReviewDraft } from "./review-draft";
 import { formatReview, noteRevisionStatus, type PinLabel } from "./review-message";
@@ -21,12 +22,20 @@ const AGENT_LIST_LIMIT = 200;
 
 type Outcome = { tone: "done"; text: string; agentId: string } | { tone: "danger"; text: string };
 
-export function ReviewScreen({ host, theme, layout, params, navigation }: PluginScreenProps) {
+const noHostSubscription = () => () => {};
+const online = () => "online" as const;
+
+export function ReviewScreen({ host, reviewHost, theme, layout, params, navigation }: PluginScreenProps & { reviewHost?: PluginHostLike | null }) {
   const { ref, onLayout, bottomInset } = useBottomInset();
   const styles = useMemo(() => makeStyles(theme, layout.compact, bottomInset), [theme, layout.compact, bottomInset]);
   const workspaceId = params.workspaceId ?? "";
-  const scope = reviewScope(host?.id, workspaceId);
-  const { draft, hydrated, persistError, missingImageCount, sendAttempt, restoredSend } = useReviewDraft(scope);
+  const scope = reviewScope(host?.id ?? reviewHost?.id, workspaceId);
+  const status = useMemo(() => ({
+    subscribe: reviewHost?.subscribeStatus.bind(reviewHost) ?? noHostSubscription,
+    read: reviewHost?.getStatus.bind(reviewHost) ?? online,
+  }), [reviewHost]);
+  const offline = useSyncExternalStore(status.subscribe, status.read, status.read) !== "online";
+  const { draft, hydrated, persistError, missingImageCount, sendAttempt, restoredSend, imagesInMemory } = useReviewDraft(scope);
   useRestoredReviewToast(scope, hydrated);
   const toast = useToast();
   const paseo = usePaseo();
@@ -43,12 +52,12 @@ export function ReviewScreen({ host, theme, layout, params, navigation }: Plugin
 
   const paths = useMemo(() => [...new Set(draft.notes.map((note) => note.path))], [draft.notes]);
   const opened = useQueries({
-    queries: paths.map((path) => ({ ...documentQueryOptions(workspaceId, path), queryFn: () => openDocument({ workspaceId, path }), retry: false })),
+    queries: paths.map((path) => ({ ...documentQueryOptions(workspaceId, path), queryFn: () => openDocument({ workspaceId, path }), enabled: !offline, retry: false })),
   });
   const revisions = new Map(paths.map((path, index) => [path, opened[index]?.data?.revision]));
   const currentRevision = (path: string) => revisions.get(path);
   const marks = useQueries({
-    queries: paths.map((path) => ({ queryKey: viewerMarksQueryKey(workspaceId, path), queryFn: () => readMarks({ workspaceId, path }), staleTime: 10_000, retry: false })),
+    queries: paths.map((path) => ({ queryKey: viewerMarksQueryKey(workspaceId, path), queryFn: () => readMarks({ workspaceId, path }), enabled: !offline, staleTime: 10_000, retry: false })),
   });
   const pins = new Map(paths.map((path, index) => [path, marks[index]?.data?.pins ?? []]));
   // A pin names the page only for the revision it was saved or confirmed on.
@@ -59,7 +68,7 @@ export function ReviewScreen({ host, theme, layout, params, navigation }: Plugin
   const agents = useQuery({
     queryKey: ["review.agents", workspaceId],
     queryFn: async () => (await paseo.agents.list({ page: { limit: AGENT_LIST_LIMIT } })).entries.map((entry) => entry.agent),
-    enabled: workspaceId !== "",
+    enabled: workspaceId !== "" && !offline,
     refetchInterval: AGENT_POLL_MS,
   });
   const recipients = useMemo(() => reviewRecipients(agents.data ?? [], workspaceId), [agents.data, workspaceId]);
@@ -84,13 +93,13 @@ export function ReviewScreen({ host, theme, layout, params, navigation }: Plugin
   };
 
   const send = async (agentId: string) => {
-    if (!hydrated || sendingRef.current) return;
+    if (!hydrated || sendingRef.current || status.read() !== "online") return;
     const name = nameFor(agentId);
     sendingRef.current = true;
     setSending(true);
     setOutcome(null);
     try {
-      const result = await submitReview(reviewDrafts, scope, paseo.agents, agentId, message);
+      const result = await submitReview(reviewDrafts, scope, paseo.agents, agentId, message, () => status.read() === "online");
       if (result.status === "sent") {
         setRecipientId(null);
         setOutcome({ tone: "done", text: `Review sent to ${name}`, agentId });
@@ -134,7 +143,11 @@ export function ReviewScreen({ host, theme, layout, params, navigation }: Plugin
   const incompleteSend = sendAttempt && sendAttempt.images.length !== sendAttempt.pageKeys.length;
   const warningStyle = [styles.label, { color: theme.colors.statusWarning }];
   const notices = <>
-    {persistError ? <Text style={styles.danger} accessibilityRole="alert">This draft is only in memory: the browser refused to store it ({persistError}). It will be lost if the app reloads.</Text> : null}
+    {persistError ? <Text style={styles.danger} accessibilityRole="alert">Could not save the latest draft changes ({persistError}). Keep this screen open or copy the review.</Text> : null}
+    {offline ? <Text style={warningStyle}>Reconnect to the host to send the review.</Text> : null}
+    {imagesInMemory && (message.images.length > 0 || Boolean(sendAttempt?.images.length)) ? (
+      <Text style={warningStyle}>Screenshots stay only until the app restarts</Text>
+    ) : null}
     {missingImageCount ? <Text style={warningStyle} accessibilityRole="alert">Some saved page images were unavailable. Your notes were restored.</Text> : null}
     {sendAttempt && !sending ? <View style={[styles.card, { padding: 12, gap: 8 }]}>
       <Text style={warningStyle} accessibilityRole="alert">
@@ -143,7 +156,7 @@ export function ReviewScreen({ host, theme, layout, params, navigation }: Plugin
       {incompleteSend ? <Text style={warningStyle} accessibilityRole="alert">Some images from the original send are unavailable. Check the chat or choose Keep draft.</Text> : null}
       <View style={[styles.toolbarGroup, { flexWrap: "wrap" }]}>
         {navigation ? <ToolbarButton theme={theme} styles={styles} label="Open chat" onPress={() => navigation.openAgent({ agentId: sendAttempt.agentId })} /> : null}
-        <ToolbarButton theme={theme} styles={styles} label={restoredSend ? "Send again" : "Retry"} disabled={locked || editing !== null || incompleteSend}
+        <ToolbarButton theme={theme} styles={styles} label={restoredSend ? "Send again" : "Retry"} disabled={offline || locked || editing !== null || incompleteSend}
           onPress={() => void send(sendAttempt.agentId)} />
         <ToolbarButton theme={theme} styles={styles} label="Keep draft" disabled={locked} onPress={() => {
           setOutcome(null);
@@ -247,7 +260,7 @@ export function ReviewScreen({ host, theme, layout, params, navigation }: Plugin
         ) : null}
         <View style={styles.toolbarGroup}>
           {!sendAttempt ? <ToolbarButton theme={theme} styles={styles} icon="Send" label={recipient ? `Send review to ${agentName(recipient)}` : "Send review"} variant={editing ? "default" : "primary"}
-            disabled={!recipient?.ready || locked || editing !== null} onPress={() => { if (recipient) void send(recipient.id); }} /> : null}
+            disabled={offline || !recipient?.ready || locked || editing !== null} onPress={() => { if (recipient) void send(recipient.id); }} /> : null}
           {sending ? <ActivityIndicator size="small" color={theme.colors.foregroundMuted} /> : null}
         </View>
         {!sendAttempt && recipient && !recipient.ready ? (

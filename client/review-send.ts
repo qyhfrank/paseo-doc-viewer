@@ -88,23 +88,30 @@ export function prepareReviewSend(agentId: string, preview: ReviewPreview): Send
 // send never asks for "interrupt". Residual race: a turn that starts between the two calls gets the
 // review steered into it on providers that can steer, and replaced on the others, because the
 // daemon's "steer" falls back to replacing the turn. Closing it needs an idle-only send in Paseo.
-export async function sendReview(agents: ReviewAgents, agentId: string, message: ReviewMessage, messageId = `review-${randomHex(12)}`): Promise<SendOutcome> {
+function assertOnline(isOnline: () => boolean) {
+  if (!isOnline()) throw new Error("Reconnect to the host to send the review");
+}
+
+export async function sendReview(agents: ReviewAgents, agentId: string, message: ReviewMessage, messageId = `review-${randomHex(12)}`, isOnline = () => true): Promise<SendOutcome> {
+  assertOnline(isOnline);
   const handle = agents.ref(agentId);
   const current = (await handle.refresh())?.agent;
   if (!current || !isOpen(current)) return { status: "missing" };
   if (!isReady(current)) return { status: "busy", label: recipientStatusLabel(current) };
   const images = message.images.map(({ data, mimeType }) => ({ data, mimeType }));
+  assertOnline(isOnline);
   await handle.send(message.text, { messageId, activeTurnBehavior: "steer", ...(images.length > 0 ? { images } : {}) });
   return { status: "sent" };
 }
 
-export async function submitReview(drafts: ReviewDrafts, scope: string, agents: ReviewAgents, agentId: string, preview: ReviewPreview): Promise<SendOutcome> {
+export async function submitReview(drafts: ReviewDrafts, scope: string, agents: ReviewAgents, agentId: string, preview: ReviewPreview, isOnline = () => true): Promise<SendOutcome> {
+  assertOnline(isOnline);
   const { sendAttempt } = drafts.view(scope);
   const attempt = sendAttempt ?? prepareReviewSend(agentId, preview);
   if (attempt.images.length !== attempt.pageKeys.length) throw new Error("Some images from the original send are unavailable");
-  if (!sendAttempt) await drafts.setSendAttempt(scope, attempt);
-  const outcome = await sendReview(agents, attempt.agentId, attempt, attempt.messageId);
-  if (outcome.status === "sent") await drafts.finishSend(scope, attempt.noteIds);
+  await drafts.persistSendAttempt(scope, attempt);
+  const outcome = await sendReview(agents, attempt.agentId, attempt, attempt.messageId, isOnline);
+  if (outcome.status === "sent") await drafts.finishSend(scope, attempt.noteIds, attempt);
   else if (!sendAttempt) await drafts.setSendAttempt(scope);
   return outcome;
 }

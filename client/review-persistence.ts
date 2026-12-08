@@ -27,6 +27,12 @@ export interface ReviewPersistence {
   deleteScope(scope: string): Promise<void>;
 }
 
+interface ReviewImageStorage {
+  loadImages(scope: string, keys: readonly string[]): Promise<Record<string, PageImage>>;
+  updateImages(scope: string, owner: Pick<PersistedReviewScope, "hostId" | "workspaceId" | "updatedAt">, changes: ImageChanges): Promise<void>;
+  discardMigratedText(scope: string, updatedAt: string): Promise<void>;
+}
+
 // The client has no DOM lib. Use only the IndexedDB operations needed by this adapter.
 type Key = string | string[];
 interface Request<T> {
@@ -80,7 +86,7 @@ function result<T>(request: Request<T>): Promise<T> {
   });
 }
 
-export function openReviewPersistence(): ReviewPersistence | null {
+export function openReviewPersistence(): (ReviewPersistence & ReviewImageStorage) | null {
   const factory = (globalThis as unknown as IndexedDbGlobal).indexedDB;
   if (!factory) return null;
 
@@ -118,15 +124,18 @@ export function openReviewPersistence(): ReviewPersistence | null {
     store.put(record, [scope, imageKey]);
   };
 
+  async function loadImages(store: Store, scope: string, keys: readonly string[]) {
+    const records = await Promise.all(keys.map((key) =>
+      result(store.get([scope, key])) as Promise<ImageRecord | undefined>));
+    return Object.fromEntries(records.flatMap((record) => record ? [[record.imageKey, record.image] as const] : []));
+  }
+
   return {
     load(scope) {
       return transact([SCOPES, IMAGES], "readonly", async (tx) => {
         const value = await result(tx.objectStore(SCOPES).get(scope)) as PersistedReviewScope | undefined;
         if (!value) return null;
-        const store = tx.objectStore(IMAGES);
-        const records = await Promise.all(value.imageKeys.map((key) =>
-          result(store.get([scope, key])) as Promise<ImageRecord | undefined>));
-        const images = Object.fromEntries(records.flatMap((record) => record ? [[record.imageKey, record.image] as const] : []));
+        const images = await loadImages(tx.objectStore(IMAGES), scope, value.imageKeys);
         const imageKeys = value.imageKeys.filter((key) => Object.hasOwn(images, key));
         const missingImageCount = value.imageKeys.length - imageKeys.length;
         if (missingImageCount === 0) return { scope: value, images };
@@ -138,6 +147,38 @@ export function openReviewPersistence(): ReviewPersistence | null {
           },
           images, missingImageCount,
         };
+      });
+    },
+    loadImages(scope, keys) {
+      return transact([IMAGES], "readonly", (tx) => loadImages(tx.objectStore(IMAGES), scope, keys));
+    },
+    updateImages(scope, owner, changes) {
+      return transact([SCOPES, IMAGES], "readwrite", async (tx) => {
+        const scopes = tx.objectStore(SCOPES);
+        const images = tx.objectStore(IMAGES);
+        const previous = await result(scopes.get(scope)) as PersistedReviewScope | undefined;
+        const keys = new Set(previous?.imageKeys);
+        for (const [key, image] of Object.entries(changes.put)) {
+          putImage(images, scope, key, image, owner.updatedAt);
+          keys.add(key);
+        }
+        for (const key of changes.remove) {
+          images.delete([scope, key]);
+          keys.delete(key);
+        }
+        // The Wave 1 orphan sweep still uses this manifest to find live image rows.
+        if (keys.size > 0 || previous?.notes.length || Object.keys(previous?.composing ?? {}).length || previous?.sendAttempt) {
+          scopes.put({ version: 1, notes: [], composing: {}, ...previous, ...owner, imageKeys: [...keys] }, scope);
+        } else scopes.delete(scope);
+      });
+    },
+    discardMigratedText(scope, updatedAt) {
+      return transact([SCOPES], "readwrite", async (tx) => {
+        const store = tx.objectStore(SCOPES);
+        const record = await result(store.get(scope)) as PersistedReviewScope | undefined;
+        if (record?.updatedAt !== updatedAt) return;
+        if (record.imageKeys.length) store.put({ ...record, notes: [], composing: {}, sendAttempt: undefined }, scope);
+        else store.delete(scope);
       });
     },
     saveScope(scope, value) {
