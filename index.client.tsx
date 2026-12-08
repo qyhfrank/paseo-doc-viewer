@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { Dimensions } from "react-native";
 import { createDocumentRouting, type DocumentOpener } from "./client/open-target";
+import { documentsViewWriteRpc, viewerStateOpenedRpc, viewerStatePinRpc, viewerStateReviewRpc, viewerStateWriteRpc } from "./shared/rpc";
 import { viewerSettingsRpc } from "./shared/settings";
 import { createPanelReader } from "./client/panel-reader";
 import { createDocumentScreen } from "./client/standalone-screen";
@@ -15,7 +16,7 @@ import { REVIEW_SCREEN_ID, reviewScreen } from "./client/review-note";
 import { reviewDrafts } from "./client/review-draft";
 import { ReviewScreen } from "./client/review-screen";
 import { ViewerSettings } from "./client/settings-screen";
-import { startViewerStateOutbox, viewerStateOutbox, wakeOnRpcSuccess } from "./client/viewer-state-outbox";
+import { connectViewerStateHost, startViewerStateOutbox, viewerStateOutbox, wakeOnRpcSuccess } from "./client/viewer-state-outbox";
 import { createTurnDocsCard, legacyTurnDocsCard } from "./client/turn-docs-card";
 import { TURN_DOCS_KIND, turnDocsSchema, turnDocsV1Schema } from "./shared/turn-docs";
 
@@ -23,6 +24,17 @@ export default function contribute(client: PluginClientContext) {
   setHostClient(client);
   const host = hostOf(client);
   const storage = storageOf(client);
+  const outbox = host && viewerStateOutbox(host.id);
+  const unbindOutbox = host && outbox && outbox.bind(storage, host);
+  if (outbox) {
+    connectViewerStateHost(outbox, {
+      position: (input) => client.rpc(viewerStateWriteRpc, input),
+      pin: (input) => client.rpc(viewerStatePinRpc, input),
+      review: (input) => client.rpc(viewerStateReviewRpc, input),
+      opened: (input) => client.rpc(viewerStateOpenedRpc, input),
+      view: (input) => client.rpc(documentsViewWriteRpc, input),
+    });
+  }
   const rpc = wakeOnRpcSuccess(client.rpc.bind(client));
   const reader = createPanelReader();
   const { openDocument, showDocuments, showBesideChat } = createDocumentRouting({
@@ -34,7 +46,7 @@ export default function contribute(client: PluginClientContext) {
   }, reader);
   const cleanups = [
     startViewerStateOutbox(undefined, host?.id),
-    ...(host ? [viewerStateOutbox(host.id).bind(storage, host)] : []),
+    ...(unbindOutbox ? [unbindOutbox] : []),
     ...(host && storage ? [reviewDrafts.bindStorage(host.id, storage)] : []),
     client.addScreen({ id: DOCUMENT_SCREEN_ID, title: documentTitle, Component: createDocumentScreen(showBesideChat) }),
     client.addCommandCenterItem({

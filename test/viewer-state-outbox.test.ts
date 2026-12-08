@@ -57,7 +57,7 @@ function setup() {
       return documentsViewWriteRpc.output.parse(await views.write(layout, view));
     }),
   };
-  return { root, directory, store, views, revision, query, showError, writes, transport: viewerStateTransport(writes, query, showError) };
+  return { root, directory, store, views, revision, query, showError, writes, transport: viewerStateTransport(writes, { queryClient: query, showError }) };
 }
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });

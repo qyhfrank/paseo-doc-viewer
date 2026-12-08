@@ -10,6 +10,7 @@ import { resolveInside } from "../server/paths";
 import { detectKind } from "../shared/kinds";
 import { compileLikePaseo, evaluateBundle } from "./paseo-compile";
 import { GROUP_ICON, KIND_ICON } from "../client/format";
+import type { PluginHostLike, PluginStorageLike } from "../client/host-client";
 import { PLUGIN_ROOT, workspace } from "./helpers";
 import { lucideIconNames, PASEO_SOURCE_MISSING } from "./paseo-real";
 
@@ -51,7 +52,7 @@ interface Registered {
   icons: string[];
 }
 
-async function loadClient(client: Record<string, unknown> = {}): Promise<Registered> {
+async function loadClient(client: Record<string, unknown> = {}) {
   const bundle = await compileLikePaseo("client");
   const host: Record<string, unknown> = {
     react,
@@ -79,7 +80,7 @@ async function loadClient(client: Record<string, unknown> = {}): Promise<Registe
     },
     release: async () => {},
   };
-  contribute(
+  const dispose = contribute(
     new Proxy(
       {
         addScreen: record(registered.screens),
@@ -96,7 +97,7 @@ async function loadClient(client: Record<string, unknown> = {}): Promise<Registe
     ),
   );
   await new Promise((resolve) => setTimeout(resolve, 0));
-  return registered;
+  return { ...registered, dispose };
 }
 
 describe("S10: open a document by path despite the missing Files-tree hook", () => {
@@ -106,6 +107,52 @@ describe("S10: open a document by path despite the missing Files-tree hook", () 
     expect(screen, "document screen").toBeDefined();
     const title = typeof screen!.title === "function" ? screen!.title({ workspaceId: "ws-1", path: "report/main.pdf" }) : screen!.title;
     expect(title).toBe("main.pdf · report");
+  });
+
+  it("replays the stored bookmark and position on chat-screen reconnect without mounting a document surface", async () => {
+    const document = { workspaceId: "ws-1", path: "report.pdf" };
+    const position = { ...document, position: { type: "page", index: 3, zoom: 1, text: false }, updatedAt: 90 };
+    const pin = { ...document, index: 2, pin: { revision: "r1", label: "Read later" } };
+    let entry: Awaited<ReturnType<PluginStorageLike["get"]>> = {
+      revision: "offline", value: [{ kind: "position", ...position }, { kind: "pin", ...pin }],
+    };
+    const transaction = vi.fn();
+    const storage: PluginStorageLike = {
+      get: async () => entry,
+      async transaction(keys, apply) {
+        expect(keys).toEqual(["outbox/v1"]);
+        transaction();
+        return apply({ get: () => entry, set: (_key, value) => { entry = { value, revision: "replayed" }; }, remove: () => { entry = null; } });
+      },
+      subscribe: () => () => {},
+    };
+    let status: ReturnType<PluginHostLike["getStatus"]> = "offline";
+    let notify: (status: "online") => void = () => {};
+    const host: PluginHostLike = {
+      id: "cold-start-chat",
+      getStatus: () => status,
+      subscribeStatus(listener) { notify = listener; return () => { notify = () => {}; }; },
+    };
+    const rpc = vi.fn(async (contract: { name: string }, _input: unknown) => {
+      switch (contract.name) {
+        case "docs.any": return { found: false };
+        case "viewer-state.write": return { saved: true };
+        case "viewer-state.pin": return { pins: [pin.pin] };
+        default: throw new Error(`unexpected rpc ${contract.name}`);
+      }
+    });
+    const { dispose } = await loadClient({ host, storage, rpc });
+    try {
+      await vi.waitFor(() => expect(transaction).toHaveBeenCalled());
+      const writes = () => rpc.mock.calls.filter(([contract]) => contract.name.startsWith("viewer-state."));
+      expect(writes()).toEqual([]);
+      status = "online";
+      notify(status);
+      await vi.waitFor(() => expect(entry?.value).toEqual([]));
+      expect(writes()).toEqual([[expect.objectContaining({ name: "viewer-state.write" }), position], [expect.objectContaining({ name: "viewer-state.pin" }), pin]]);
+    } finally {
+      dispose();
+    }
   });
 
   it("S10: a workspace Command Center item opens the most recently changed document in one tap", async () => {

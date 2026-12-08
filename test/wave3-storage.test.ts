@@ -16,7 +16,6 @@ function storageNamespace() {
   const data = new Map<string, Entry>();
   const listeners = new Map<Listener, PluginStorageLike>();
   let queue = Promise.resolve();
-  let revision = 0;
   return {
     open(): PluginStorageLike {
       const handle: PluginStorageLike = {
@@ -36,7 +35,7 @@ function storageNamespace() {
               set(key, input) {
                 const value = z.json().parse(input);
                 if (Buffer.byteLength(key + JSON.stringify(value)) > 1_048_576) throw new Error("quota");
-                writes.set(checked(key), { value, revision: String(++revision) });
+                writes.set(checked(key), { value, revision: crypto.randomUUID() });
               },
               remove: (key) => { writes.set(checked(key), null); },
             });
@@ -190,21 +189,86 @@ describe("Wave 3 review storage", () => {
     });
   });
 
-  it("flushes pending composing text after rebinding the hot cache to a new SDK handle", async () => {
+  it("flushes pending composing text after rebinding to an unchanged saved draft", async () => {
+    vi.stubGlobal("indexedDB", undefined);
+    const namespace = storageNamespace();
+    const storage = namespace.open();
+    const { drafts, stop } = draftsOn(storage);
+    await hydrated(drafts);
+    const saved = drafts.addNote(scope, note)!;
+    await vi.waitFor(async () => expect((await storage.get(reviewKey))?.value).toMatchObject({ notes: [saved] }));
+    await drafts.setSendAttempt(scope);
+    vi.useFakeTimers();
+    drafts.setComposing(scope, note.path, note);
+    stop();
+    const rebound = namespace.open();
+    const cleanup = drafts.bindStorage("host", rebound);
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await rebound.get(reviewKey))?.value).toMatchObject({ composing: { [note.path]: { text: note.text } } });
+    cleanup();
+  });
+
+  it("keeps newer composing text typed while the rebind is reading the saved draft", async () => {
     vi.stubGlobal("indexedDB", undefined);
     const namespace = storageNamespace();
     const { drafts, stop } = draftsOn(namespace.open());
     await hydrated(drafts);
+    drafts.addNote(scope, note);
+    await drafts.setSendAttempt(scope);
     vi.useFakeTimers();
     drafts.setComposing(scope, note.path, note);
     stop();
-    await vi.advanceTimersByTimeAsync(300);
-    const storage = namespace.open();
-    expect(await storage.get(reviewKey)).toBeNull();
-    const cleanup = drafts.bindStorage("host", storage);
-    await vi.advanceTimersByTimeAsync(0);
-    expect((await storage.get(reviewKey))?.value).toMatchObject({ composing: { [note.path]: { text: note.text } } });
-    cleanup();
+
+    const rebound = namespace.open();
+    let finishRead!: () => void;
+    const reading = new Promise<void>((resolve) => { finishRead = resolve; });
+    const transaction = rebound.transaction;
+    vi.spyOn(rebound, "transaction").mockImplementationOnce(async (keys, apply) => {
+      await reading;
+      return transaction(keys, apply);
+    });
+    const cleanup = drafts.bindStorage("host", rebound);
+    try {
+      drafts.setComposing(scope, note.path, { ...note, text: "Typed after rebind" });
+      await vi.advanceTimersByTimeAsync(300);
+      finishRead();
+      await vi.advanceTimersByTimeAsync(0);
+      expect((await rebound.get(reviewKey))?.value).toMatchObject({ composing: { [note.path]: { text: "Typed after rebind" } } });
+    } finally {
+      finishRead();
+      cleanup();
+    }
+  });
+
+  it.each(["empty", "repopulated"])("discards pre-disposal edits when rebinding to a %s replacement namespace", async (replacement) => {
+    vi.stubGlobal("indexedDB", undefined);
+    const storage = storageNamespace().open();
+    const { drafts, stop } = draftsOn(storage);
+    await hydrated(drafts);
+    const old = drafts.addNote(scope, note)!;
+    await drafts.setSendAttempt(scope);
+    const fresh = storageNamespace().open();
+    if (replacement === "repopulated") {
+      await fresh.transaction([reviewKey], (tx) => tx.set(reviewKey, {
+        notes: [], imageRefs: {}, composing: { [note.path]: { revision: note.revision, page: note.page, text: "New host draft" } },
+      }));
+    }
+    const expected = await fresh.get(reviewKey);
+    vi.useFakeTimers();
+    drafts.setComposing(scope, note.path, note);
+    expect(vi.getTimerCount()).toBe(1);
+    stop();
+    expect.soft(vi.getTimerCount()).toBe(0);
+    const cleanup = drafts.bindStorage("host", fresh);
+    try {
+      await vi.advanceTimersByTimeAsync(300);
+      expect(await fresh.get(reviewKey)).toEqual(expected);
+      expect(drafts.composing(scope, note.path)?.text).toBe(replacement === "empty" ? undefined : "New host draft");
+      expect(drafts.get(scope).notes).toEqual([]);
+      expect((await storage.get(reviewKey))?.value).toMatchObject({ notes: [old], composing: {} });
+    } finally {
+      cleanup();
+    }
   });
 
   it("merges concurrent adds and reloads external edits and removals without losing local composing", async () => {
@@ -310,6 +374,62 @@ describe("Wave 3 review storage", () => {
     second.detachImage(scope, key);
     await vi.waitFor(() => expect(first.get(scope).images).toEqual({}));
     await vi.waitFor(async () => expect(await legacy.loadImages(scope, [id])).toEqual({}));
+  });
+
+  it("rolls back a new screenshot in IDB when the SDK rejects its reference with quota", async () => {
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    const storage = storageNamespace().open();
+    const { drafts } = draftsOn(storage);
+    await hydrated(drafts);
+    const key = pageImageKey(drafts.addNote(scope, note)!);
+    await drafts.setSendAttempt(scope);
+    const web = openReviewPersistence()!;
+    const imageBeforeFailure = vi.fn();
+    vi.spyOn(storage, "transaction").mockImplementationOnce(async () => {
+      imageBeforeFailure((await web.load(scope))?.images);
+      throw Object.assign(new Error("quota"), { name: "PluginStorageError", code: "quota" });
+    });
+    expect(drafts.attachImage(scope, key, largeImage)).toBe(true);
+    await vi.waitFor(() => expect(drafts.persistError(scope)).toBe("quota"));
+    const staged = imageBeforeFailure.mock.calls[0]?.[0];
+    expect(Object.values(staged)).toEqual([largeImage]);
+    expect(Object.keys(await web.loadImages(scope, Object.keys(staged)))).toEqual([]);
+    expect(await web.load(scope)).toBeNull();
+    expect((await storage.get(reviewKey))?.value).toMatchObject({ imageRefs: {} });
+
+    await drafts.setSendAttempt(scope);
+    expect(drafts.persistError(scope)).toBeNull();
+    expect((await web.load(scope))?.images).toEqual(staged);
+  });
+
+  it("sweeps crash leftovers in IDB on bind while keeping live draft and frozen-send images", async () => {
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    const namespace = storageNamespace();
+    const { drafts, stop } = draftsOn(namespace.open());
+    await hydrated(drafts);
+    const key = pageImageKey(drafts.addNote(scope, note)!);
+    drafts.attachImage(scope, key, largeImage);
+    await drafts.setSendAttempt(scope, prepareReviewSend("agent", formatReview(drafts.get(scope), () => "r1")));
+    stop();
+
+    const web = openReviewPersistence()!;
+    const liveKeys = Object.keys((await web.load(scope))!.images);
+    expect(liveKeys).toHaveLength(2);
+    const owner = { hostId: "host", workspaceId: "workspace", updatedAt: new Date().toISOString() };
+    await web.updateImages(scope, owner, { put: { crash: largeImage }, remove: [] });
+    const orphanScope = reviewScope("host", "never-saved");
+    await web.updateImages(orphanScope, { ...owner, workspaceId: "never-saved" }, { put: { crash: largeImage }, remove: [] });
+    const { stop: cleanup } = draftsOn(namespace.open());
+    try {
+      await vi.waitFor(async () => {
+        expect(Object.keys(await web.loadImages(scope, ["crash"]))).toEqual([]);
+        expect(Object.keys(await web.loadImages(orphanScope, ["crash"]))).toEqual([]);
+      });
+      expect((await web.load(scope))?.scope.imageKeys).toEqual(liveKeys);
+      expect(Object.keys(await web.loadImages(scope, liveKeys))).toEqual(liveKeys);
+    } finally {
+      cleanup();
+    }
   });
 
   it("keeps old hosts on Wave 1 IndexedDB or in memory when IndexedDB is absent", async () => {

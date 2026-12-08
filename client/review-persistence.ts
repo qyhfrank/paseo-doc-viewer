@@ -16,6 +16,15 @@ interface ImageChanges {
   readonly remove: readonly string[];
 }
 
+type SdkImageReferences = {
+  hostId: string;
+  read(scope: PersistedReviewScope): Promise<readonly string[] | null>;
+};
+
+export function hasReviewContent({ notes, composing, sendAttempt }: Pick<PersistedReviewScope, "notes" | "composing" | "sendAttempt">) {
+  return notes.length > 0 || Object.keys(composing).length > 0 || Boolean(sendAttempt);
+}
+
 export interface ReviewPersistence {
   load(scope: string): Promise<{ scope: PersistedReviewScope; images: Record<string, PageImage>; missingImageCount?: number } | null>;
   saveScope(scope: string, value: PersistedReviewScope): Promise<void>;
@@ -23,11 +32,12 @@ export interface ReviewPersistence {
   saveScopeAndImages?(scope: string, value: PersistedReviewScope, images: ImageChanges): Promise<void>;
   putImage(scope: string, key: string, image: PageImage): Promise<void>;
   deleteImages(scope: string, keys: readonly string[]): Promise<void>;
-  collectOrphans(): Promise<number>;
+  collectOrphans(sdk?: SdkImageReferences): Promise<number>;
   deleteScope(scope: string): Promise<void>;
 }
 
 interface ReviewImageStorage {
+  withImageLock<T>(work: () => Promise<T>): Promise<T>;
   loadImages(scope: string, keys: readonly string[]): Promise<Record<string, PageImage>>;
   updateImages(scope: string, owner: Pick<PersistedReviewScope, "hostId" | "workspaceId" | "updatedAt">, changes: ImageChanges): Promise<void>;
   discardMigratedText(scope: string, updatedAt: string): Promise<void>;
@@ -78,6 +88,17 @@ interface ImageRecord {
 const SCOPES = "scopes";
 const IMAGES = "images";
 const BY_SCOPE = "byScope";
+const IMAGE_LOCK = "paseo-doc-viewer-review-images";
+const localLock = Symbol.for(IMAGE_LOCK);
+
+function withImageLock<T>(work: () => Promise<T>): Promise<T> {
+  const { navigator } = globalThis as unknown as { navigator?: { locks?: { request(name: string, work: () => Promise<T>): Promise<T> } } };
+  if (navigator?.locks) return navigator.locks.request(IMAGE_LOCK, work);
+  const shared = globalThis as { [localLock]?: Promise<void> };
+  const running = (shared[localLock] ?? Promise.resolve()).then(work);
+  shared[localLock] = running.then(() => {}, () => {});
+  return running;
+}
 
 function result<T>(request: Request<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -131,6 +152,7 @@ export function openReviewPersistence(): (ReviewPersistence & ReviewImageStorage
   }
 
   return {
+    withImageLock,
     load(scope) {
       return transact([SCOPES, IMAGES], "readonly", async (tx) => {
         const value = await result(tx.objectStore(SCOPES).get(scope)) as PersistedReviewScope | undefined;
@@ -166,8 +188,7 @@ export function openReviewPersistence(): (ReviewPersistence & ReviewImageStorage
           images.delete([scope, key]);
           keys.delete(key);
         }
-        // The Wave 1 orphan sweep still uses this manifest to find live image rows.
-        if (keys.size > 0 || previous?.notes.length || Object.keys(previous?.composing ?? {}).length || previous?.sendAttempt) {
+        if (keys.size > 0 || (previous && hasReviewContent(previous))) {
           scopes.put({ version: 1, notes: [], composing: {}, ...previous, ...owner, imageKeys: [...keys] }, scope);
         } else scopes.delete(scope);
       });
@@ -201,14 +222,37 @@ export function openReviewPersistence(): (ReviewPersistence & ReviewImageStorage
         for (const key of keys) images.delete([scope, key]);
       });
     },
-    collectOrphans() {
-      return transact([SCOPES, IMAGES], "readwrite", async (tx) => {
-        const images = tx.objectStore(IMAGES);
-        const [scopes, keys] = await Promise.all([result(tx.objectStore(SCOPES).getAll()), result(images.getAllKeys())]);
-        const kept = new Map(scopes.map((value) => [`${value.hostId}\0${value.workspaceId}`, new Set(value.imageKeys)]));
-        const orphans = keys.filter(([scope, key]) => !kept.get(scope)?.has(key));
-        for (const key of orphans) images.delete(key);
-        return orphans.length;
+    collectOrphans(sdk) {
+      return withImageLock(async () => {
+        const refs = new Map<string, { keys: readonly string[]; updatedAt: string }>();
+        if (sdk) {
+          const scopes = await transact([SCOPES], "readonly", (tx) => result(tx.objectStore(SCOPES).getAll()));
+          for (const scope of scopes) {
+            if (scope.hostId !== sdk.hostId || !scope.imageKeys.length) continue;
+            const keys = await sdk.read(scope);
+            if (keys) refs.set(`${scope.hostId}\0${scope.workspaceId}`, { keys, updatedAt: scope.updatedAt });
+          }
+        }
+        return transact([SCOPES, IMAGES], "readwrite", async (tx) => {
+          const images = tx.objectStore(IMAGES);
+          const store = tx.objectStore(SCOPES);
+          const [scopes, keys] = await Promise.all([result(store.getAll()), result(images.getAllKeys())]);
+          const kept = new Map(scopes.map((value) => {
+            const scope = `${value.hostId}\0${value.workspaceId}`;
+            const live = refs.get(scope);
+            if (!live || live.updatedAt !== value.updatedAt) return [scope, new Set(value.imageKeys)] as const;
+            const keep = new Set(live.keys);
+            const imageKeys = value.imageKeys.filter((key) => keep.has(key));
+            if (imageKeys.length !== value.imageKeys.length) {
+              if (imageKeys.length || hasReviewContent(value)) store.put({ ...value, imageKeys }, scope);
+              else store.delete(scope);
+            }
+            return [scope, keep] as const;
+          }));
+          const orphans = keys.filter(([scope, key]) => !kept.get(scope)?.has(key));
+          for (const key of orphans) images.delete(key);
+          return orphans.length;
+        });
       });
     },
     deleteScope(scope) {

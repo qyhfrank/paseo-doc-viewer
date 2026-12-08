@@ -94,8 +94,10 @@ interface ScopeState {
   readonly hostId: string;
   readonly workspaceId: string;
   sdk?: ReturnType<typeof reviewSdkStorage>;
+  sdkRevision?: string | null;
+  rebind?: { writes: ReviewWrite[]; composing: Map<string, ComposingNote | null> };
   readonly writes: ReviewWrite[];
-  readonly composingChanges: Map<string, ComposingNote | null>;
+  composingChanges: Map<string, ComposingNote | null>;
   composing: Map<string, ComposingNote>;
   readonly touchedPaths: Set<string>;
   readonly restoredPaths: Set<string>;
@@ -133,16 +135,13 @@ function withComposing(current: Iterable<readonly [string, ComposingNote]>, chan
 
 export function createReviewDrafts(options: { persistence?: ReviewPersistence | null; now?: () => string } = {}) {
   const states = new Map<string, ScopeState>();
-  const storages = new Map<string, PluginStorageLike>();
+  const storages = new Map<string, { storage: PluginStorageLike }>();
   const listeners = new Set<() => void>();
   const now = options.now ?? (() => new Date().toISOString());
   let persistence = options.persistence;
   let web: ReturnType<typeof openReviewPersistence> | undefined;
   function webPersistence() {
-    if (web === undefined) {
-      web = openReviewPersistence();
-      void web?.collectOrphans().catch((failure) => console.warn("Could not clean up review images", failure));
-    }
+    if (web === undefined) web = openReviewPersistence();
     return web;
   }
   const publish = (state: ScopeState, patch: Partial<DraftView>) => {
@@ -156,16 +155,39 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
     state.dirty ||= refresh;
     return (state.writing ??= Promise.resolve().then(async () => {
       try {
-        while (state.sdk === sdk && (state.dirty || state.writes.length)) {
+        while (state.sdk === sdk && (state.dirty || state.writes.length || state.rebind)) {
           state.dirty = false;
-          const writes = state.writes.slice();
+          let writes = state.writes.slice();
           try {
-            const initial = !state.view.hydrated;
-            const saved = writes.length ? await sdk.write(writes) : await sdk.read();
-            state.writes.splice(0, writes.length);
+            let initial = !state.view.hydrated;
+            let saved: Awaited<ReturnType<typeof sdk.read>> | undefined;
+            if (state.rebind) {
+              const { writes: suspended, composing } = state.rebind;
+              saved = await sdk.read();
+              if (state.sdk !== sdk) return;
+              state.rebind = undefined;
+              if (saved.revision !== null && saved.revision === state.sdkRevision) {
+                state.writes.unshift(...suspended);
+                for (const [path, note] of state.composingChanges) {
+                  composing.delete(path);
+                  composing.set(path, note);
+                }
+                state.composingChanges = composing;
+              } else {
+                state.restoredNotes = 0;
+                state.restoredPaths.clear();
+                state.view = { ...state.view, draft: EMPTY, sendAttempt: undefined, restoredSend: false };
+                initial = true;
+              }
+              if (state.timer === undefined) saveComposing(state);
+              writes = state.writes.slice();
+            }
+            saved = writes.length ? await sdk.write(writes) : saved ?? await sdk.read();
             if (state.sdk !== sdk) return;
+            state.sdkRevision = saved.revision;
+            state.writes.splice(0, writes.length);
             if (state.writes.length || state.dirty) continue;
-            const updated = await sdk.project(saved);
+            const updated = await sdk.project(saved.review);
             if (state.sdk !== sdk) return;
             if (state.writes.length || state.dirty) continue;
             const { draft, sendAttempt, restoredSend } = state.view;
@@ -200,16 +222,22 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
   }
 
   function sdkFor(state: ScopeState, storage: PluginStorageLike) {
+    if (state.sdkRevision !== undefined) {
+      clearTimeout(state.timer);
+      state.timer = undefined;
+      state.rebind = { writes: state.writes.splice(0), composing: state.composingChanges };
+      state.composingChanges = new Map();
+    }
     state.sdk = reviewSdkStorage(storage, webPersistence(), state.hostId, state.workspaceId);
     state.view = { ...state.view, imagesInMemory: !state.sdk.hasImages };
-    if (state.composingChanges.size && state.timer === undefined) saveComposing(state);
+    if (state.sdkRevision === undefined) state.sdkRevision = null;
     void syncSdk(state, true);
   }
 
   function saveComposing(state: ScopeState) {
     clearTimeout(state.timer);
     state.timer = undefined;
-    if (!state.sdk || !state.composingChanges.size) return;
+    if (!state.sdk || state.rebind || !state.composingChanges.size) return;
     const changes = [...state.composingChanges];
     state.composingChanges.clear();
     state.writes.push({ apply: (current) => ({
@@ -262,8 +290,12 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
     if (state) return state;
     const separator = scope.indexOf("\0");
     const hostId = separator > 0 ? scope.slice(0, separator) : "";
-    const sdk = storages.get(hostId);
-    if (hostId && !sdk && persistence === undefined) persistence = webPersistence();
+    const sdk = storages.get(hostId)?.storage;
+    if (hostId && !sdk && persistence === undefined) {
+      const legacy = webPersistence();
+      persistence = legacy;
+      void legacy?.collectOrphans().catch((failure) => console.warn("Could not clean up review images", failure));
+    }
     const storage = hostId && !sdk ? persistence ?? null : null;
     state = {
       view: { draft: EMPTY, hydrated: !storage && !sdk, persistError: null, restoredSend: false, imagesInMemory: !storage },
@@ -366,19 +398,30 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
 
   return {
     bindStorage(hostId: string, storage: PluginStorageLike) {
-      storages.set(hostId, storage);
+      const binding = { storage };
+      storages.set(hostId, binding);
+      const images = webPersistence();
+      void images?.collectOrphans({
+        hostId,
+        read: (scope) => reviewSdkStorage(storage, images, hostId, scope.workspaceId).referencedImageKeys(scope),
+      }).catch((failure) => console.warn("Could not clean up review images", failure));
       for (const state of states.values()) if (state.hostId === hostId) sdkFor(state, storage);
       const unsubscribe = storage.subscribe(({ origin, keys }) => {
-        if (origin !== "external") return;
+        if (origin !== "external" || storages.get(hostId) !== binding) return;
         for (const state of states.values()) {
           if (state.hostId === hostId && state.sdk?.keys.some((key) => keys.includes(key))) void syncSdk(state, true);
         }
       });
       return () => {
         unsubscribe();
-        if (storages.get(hostId) !== storage) return;
+        if (storages.get(hostId) !== binding) return;
         storages.delete(hostId);
-        for (const state of states.values()) if (state.hostId === hostId) state.sdk = undefined;
+        for (const state of states.values()) {
+          if (state.hostId !== hostId) continue;
+          clearTimeout(state.timer);
+          state.timer = undefined;
+          state.sdk = undefined;
+        }
       };
     },
     get: (scope: string) => stateFor(scope).view.draft,
@@ -504,6 +547,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
       state.cleared = true;
       state.composing.clear();
       state.composingChanges.clear();
+      state.rebind?.composing.clear();
       clearTimeout(state.timer);
       state.timer = undefined;
       state.restoredPaths.clear();

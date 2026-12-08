@@ -377,7 +377,9 @@ type Outbox = ReturnType<typeof createViewerStateOutbox>;
 const hostsKey = Symbol.for("paseo-doc-viewer/viewer-state-outboxes/v2");
 const outboxes: Map<string, Outbox> = Reflect.get(globalThis, hostsKey) ?? new Map();
 Reflect.set(globalThis, hostsKey, outboxes);
-const connections = new Map<Outbox, { queryClient: QueryClient; disconnect(): void }>();
+type Feedback = { queryClient?: QueryClient; showError(message: string): void };
+type Connection = { atActivation: boolean; feedback: Feedback; unsubscribe?: () => void; disconnect(): void };
+const connections = new Map<Outbox, Connection>();
 
 export function viewerStateOutbox(hostId = "default"): Outbox {
   let outbox = outboxes.get(hostId);
@@ -406,9 +408,9 @@ export function startViewerStateOutbox(environment = globalThis as unknown as En
   return () => {
     window?.removeEventListener?.("online", wakeConnectedOutboxes);
     document?.removeEventListener?.("visibilitychange", visible);
-    for (const [outbox, { disconnect }] of connections) {
+    for (const [outbox, connection] of connections) {
       if (hostId !== undefined && outboxes.get(hostId) !== outbox) continue;
-      disconnect();
+      connection.disconnect();
       connections.delete(outbox);
     }
   };
@@ -434,8 +436,10 @@ type WriteRpcs = {
   view: ReturnType<typeof useRpc<typeof documentsViewWriteRpc.input, typeof documentsViewWriteRpc.output>>;
 };
 
-export function viewerStateTransport(rpc: WriteRpcs, queryClient: QueryClient, showError: (message: string) => void): Transport {
+export function viewerStateTransport(rpc: WriteRpcs, feedback: Feedback): Transport {
   function mergeMarks(workspaceId: string, path: string, change: Partial<ViewerStateReadOutput>) {
+    const { queryClient } = feedback;
+    if (!queryClient) return;
     const queryKey = viewerMarksQueryKey(workspaceId, path);
     void queryClient.cancelQueries({ queryKey });
     const hadMarks = queryClient.getQueryData(queryKey) !== undefined;
@@ -452,7 +456,7 @@ export function viewerStateTransport(rpc: WriteRpcs, queryClient: QueryClient, s
         case "position": {
           const { position, updatedAt, workspaceId, path } = op;
           const answer = await rpc.position({ workspaceId, path, position, updatedAt });
-          if (!answer.saved) return () => { void queryClient.invalidateQueries({ queryKey: ["doc.open", workspaceId] }); };
+          if (!answer.saved) return () => { void feedback.queryClient?.invalidateQueries({ queryKey: ["doc.open", workspaceId] }); };
           break;
         }
         case "pin": {
@@ -465,10 +469,10 @@ export function viewerStateTransport(rpc: WriteRpcs, queryClient: QueryClient, s
           const answer = await rpc.review({ workspaceId, path, revision, expectedRevision });
           return (latest) => {
             mergeMarks(workspaceId, path, { review: answer.review });
-            void queryClient.invalidateQueries({ queryKey: ["docs.recent", workspaceId] });
+            void feedback.queryClient?.invalidateQueries({ queryKey: ["docs.recent", workspaceId] });
             if (revision !== null && answer.revision !== revision) {
-              void queryClient.invalidateQueries({ queryKey: ["doc.open", workspaceId] });
-              if (latest) showError("The file changed while it was open. Check the latest version, then mark it reviewed.");
+              void feedback.queryClient?.invalidateQueries({ queryKey: ["doc.open", workspaceId] });
+              if (latest) feedback.showError("The file changed while it was open. Check the latest version, then mark it reviewed.");
             }
           };
         }
@@ -476,23 +480,23 @@ export function viewerStateTransport(rpc: WriteRpcs, queryClient: QueryClient, s
           const { workspaceId, path, revision } = op;
           const { marked } = await rpc.opened({ workspaceId, path, revision });
           return () => {
-            if (marked) void queryClient.invalidateQueries({ queryKey: ["docs.recent", workspaceId] });
+            if (marked) void feedback.queryClient?.invalidateQueries({ queryKey: ["docs.recent", workspaceId] });
             openedMarks.notify({ workspaceId, path });
           };
         }
         case "documents-view": {
           const answer = await rpc.view({ layout: op.layout, view: op.view });
           return () => {
-            void queryClient.cancelQueries({ queryKey: VIEW_QUERY_KEY });
-            queryClient.setQueryData(VIEW_QUERY_KEY, answer);
+            void feedback.queryClient?.cancelQueries({ queryKey: VIEW_QUERY_KEY });
+            feedback.queryClient?.setQueryData(VIEW_QUERY_KEY, answer);
           };
         }
       }
     },
     reject(op, error) {
-      if (op.kind === "pin" || op.kind === "review") showError(errorText(error));
+      if (op.kind === "pin" || op.kind === "review") feedback.showError(errorText(error));
       if (op.kind === "documents-view") {
-        queryClient.setQueryData<DocumentsViewCache>(VIEW_QUERY_KEY, (current) => {
+        feedback.queryClient?.setQueryData<DocumentsViewCache>(VIEW_QUERY_KEY, (current) => {
           if (!current?.confirmed) return current;
           const views = { ...current.views };
           const confirmed = current.confirmed[op.layout];
@@ -505,13 +509,20 @@ export function viewerStateTransport(rpc: WriteRpcs, queryClient: QueryClient, s
   };
 }
 
-export function connectViewerStateHost(outbox: Outbox, rpc: WriteRpcs, queryClient: QueryClient, showError: (message: string) => void) {
-  const current = connections.get(outbox);
-  if (current?.queryClient === queryClient) return;
-  current?.disconnect();
-  const disconnect = outbox.connect(viewerStateTransport(rpc, queryClient, showError));
-  const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+export function connectViewerStateHost(outbox: Outbox, rpc: WriteRpcs, queryClient?: QueryClient, showError = (message: string) => console.warn(message)) {
+  let connection = connections.get(outbox);
+  if (!queryClient || !connection || (!connection.atActivation && connection.feedback.queryClient !== queryClient)) {
+    connection?.disconnect();
+    const feedback = { showError };
+    const disconnect = outbox.connect(viewerStateTransport(rpc, feedback));
+    connection = { atActivation: !queryClient, feedback, disconnect() { this.unsubscribe?.(); disconnect(); } };
+    connections.set(outbox, connection);
+  }
+  if (!queryClient || connection.feedback.queryClient === queryClient) return;
+  connection.unsubscribe?.();
+  connection.feedback.queryClient = queryClient;
+  connection.feedback.showError = showError;
+  connection.unsubscribe = queryClient.getQueryCache().subscribe((event) => {
     if (event.type === "updated" && event.action.type === "success" && !event.action.manual) outbox.wake();
   });
-  connections.set(outbox, { queryClient, disconnect() { unsubscribe(); disconnect(); } });
 }
