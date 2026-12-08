@@ -96,10 +96,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(viewerStateReadRpc, async ({ workspaceId, path }, { paseo }) =>
     readViewerState(viewerStateStore, await rootOf(paseo, workspaceId), path),
   );
-  server.handle(viewerStateWriteRpc, async ({ workspaceId, path, position }, { paseo }) => {
+  server.handle(viewerStateWriteRpc, async ({ workspaceId, path, position, updatedAt }, { paseo }) => {
     const key = await viewerStateStore.key(await rootOf(paseo, workspaceId), path);
-    await viewerStateStore.write(key, position);
-    return { saved: true };
+    return viewerStateStore.write(key, position, updatedAt);
   });
   server.handle(viewerStatePinRpc, async ({ workspaceId, path, index, pin }, { paseo }) =>
     setPin(viewerStateStore, await rootOf(paseo, workspaceId), path, index, pin),

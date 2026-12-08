@@ -115,8 +115,9 @@ describe("doc.open: a file tab opens by its absolute path in one call", () => {
     expect(first.pageSizes).toEqual([{ count: 3, width: 595.2, height: 841.92 }]);
 
     const position = { type: "page", index: 2, zoom: 1.5, text: false };
-    await call("viewer-state.write", viewerStateWriteRpc.input.parse({ workspaceId: "ws", path: "statement.pdf", position }));
-    expect((await open({ absolutePath: join(root, "statement.pdf") })).saved).toMatchObject({ position });
+    expect(await call("viewer-state.write", viewerStateWriteRpc.input.parse({ workspaceId: "ws", path: "statement.pdf", position, updatedAt: 200 }))).toEqual({ saved: true });
+    expect(await call("viewer-state.write", viewerStateWriteRpc.input.parse({ workspaceId: "ws", path: "statement.pdf", position: null, updatedAt: 199 }))).toEqual({ saved: false });
+    expect((await open({ absolutePath: join(root, "statement.pdf") })).saved).toEqual({ position, updatedAt: 200 });
     // By workspace path, as every other screen opens it, the answer is the same.
     expect(await open({ path: "statement.pdf" })).toMatchObject({ path: "statement.pdf", revision: first.revision, saved: { position } });
     // The calls above came within seconds of each other, so they shared one lookup of the workspace.

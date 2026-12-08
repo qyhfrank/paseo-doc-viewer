@@ -4,7 +4,7 @@ import { FindScope } from "./web";
 import { DownloadOriginal } from "./download-original";
 import { type PluginOpenScreenInput, type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { docLocateRpc, docOpenRpc, type DocOpenOutput } from "../shared/rpc";
 import { BlocksViewer } from "./blocks-viewer";
@@ -18,7 +18,7 @@ import { SheetViewer } from "./sheet-viewer";
 import { ErrorState, LoadingState, makeStyles, MessageState, StatusPill, type Styles, ToolbarButton } from "./ui";
 import { useBottomInset } from "./use-bottom-inset";
 import { useViewerPosition } from "./use-viewer-position";
-import { useOpenedMark, useViewerMarks } from "./use-viewer-marks";
+import { useOpenedMark, useViewerMarks, useViewerStateHost } from "./use-viewer-marks";
 import { type DocumentReview, reviewStatus } from "./review";
 import { MediaViewer } from "./media-viewer";
 import { kindForPath } from "../shared/kinds";
@@ -28,6 +28,7 @@ import { parseSiblings, type SiblingPosition, siblingPosition } from "./siblings
 import { emptyNotePage, reviewDrafts, reviewScope, reviewUnit, useReviewDraft } from "./review-draft";
 import { NoteComposer, reviewScreen, useRestoredReviewToast } from "./review-note";
 import { OpenChooser } from "./open-chooser";
+import { ViewerStateHost } from "./viewer-state-outbox";
 
 // The Documents panel, a Paseo file tab and the standalone screen pass their own opener, so stepping
 // stays where the reader is. `phone` is the host's layout; the panel passes a compact layout for its
@@ -46,7 +47,8 @@ export function DocumentScreen({ host, theme, layout, params, absolutePath, open
   const styles = useMemo(() => makeStyles(theme, layout.compact, bottomInset, phone), [theme, layout.compact, bottomInset, phone]);
   const workspaceId = params.workspaceId ?? "";
   const source = absolutePath ?? params.path ?? "";
-  const documentKey = `${workspaceId}\0${source}`;
+  const documentKey = `${host?.id ?? "default"}\0${workspaceId}\0${source}`;
+  useViewerStateHost(host?.id);
   const [unlock, setUnlock] = useState<{ documentKey: string; password: string; attempt: number } | null>(null);
   const unlocked = unlock?.documentKey === documentKey ? unlock : null;
   const password = unlocked?.password;
@@ -116,9 +118,11 @@ export function DocumentScreen({ host, theme, layout, params, absolutePath, open
     );
   } else {
     body = (
-      <DocumentBody key={documentKey} document={opened.data} saved={opened.isFetchedAfterMount ? opened.data.saved : undefined}
-        workspaceId={workspaceId} path={path} password={password} compact={layout.compact}
-        reviewScope={reviewScope(host?.id, workspaceId)} stepper={stepper} besideChat={besideChat} theme={theme} styles={styles} />
+      <ViewerStateHost.Provider value={host?.id}>
+        <DocumentBody key={documentKey} document={opened.data} saved={opened.isFetchedAfterMount ? opened.data.saved : undefined}
+          workspaceId={workspaceId} path={path} password={password} compact={layout.compact}
+          reviewScope={reviewScope(host?.id, workspaceId)} stepper={stepper} besideChat={besideChat} theme={theme} styles={styles} />
+      </ViewerStateHost.Provider>
     );
   }
   return (
@@ -156,7 +160,8 @@ function ViewerContent({
   theme: PluginScreenProps["theme"];
   styles: Styles;
 }) {
-  const position = useViewerPosition(workspaceId, path, saved);
+  const hostId = useContext(ViewerStateHost);
+  const position = useViewerPosition(workspaceId, path, saved, hostId, document.saved);
   const remembers = ["pdf", "pptx", "image-raster", "image-decoded", "xlsx", "csv", "jsonl", "parquet"].includes(document.kind);
   if (remembers && !position.ready) return <LoadingState theme={theme} styles={styles} />;
   const common = { workspaceId, path, revision: document.revision, theme, styles, navigation };
@@ -270,7 +275,7 @@ function MarkReviewed({ marks, status, revision, labeled, theme, styles }: {
   const reviewed = status === "reviewed";
   return <ToolbarButton theme={theme} styles={styles} icon="Check" label={labeled ? "Mark reviewed" : undefined}
     accessibilityLabel="Mark reviewed" variant="toggle" selected={reviewed}
-    disabled={marks.saving} onPress={() => void marks.setReview(reviewed ? null : revision)} />;
+    onPress={() => marks.setReview(reviewed ? null : revision)} />;
 }
 
 function SiblingStepper({ position, theme, styles, onOpen }: {

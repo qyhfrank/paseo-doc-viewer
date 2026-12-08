@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { once } from "node:events";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { deckPptx, inspectionWorkbook, textPdf } from "../fixtures/generators.ts";
+import { PINS_MAX_PER_FILE } from "../../shared/limits.ts";
 // One directory per run: a shared one under node_modules let concurrent runs overwrite each other's bundle and fixtures.
 const chosenDirectory = process.env.VIEWER_BROWSER_DIR;
 const directory = chosenDirectory ? resolve(chosenDirectory) : await mkdtemp(join(tmpdir(), "viewer-browser-"));
@@ -1814,6 +1815,76 @@ try {
   await expect(page.getByText("Document 1 of 2", { exact: true })).toBeVisible();
   expect(await routed()).toEqual(noRoute);
   expect(await page.evaluate(() => document.querySelector("main").scrollWidth)).toBe(390);
+  // Only the mutation RPCs go offline so a reload can still render the document and its pending state.
+  const offlineDoc = { workspaceId: "workspace", path: "report.pdf" };
+  const directRpc = async (method, input) => {
+    const response = await fetch(`http://127.0.0.1:${port}/rpc`, { method: "POST", body: JSON.stringify({ method, input }) });
+    const answer = await response.json();
+    if (answer.error) throw new Error(answer.error);
+    return answer;
+  };
+  const { revision: offlineRevision } = await directRpc("doc.open", offlineDoc);
+  await directRpc("viewer-state.review", { ...offlineDoc, revision: null });
+  for (let index = 0; index < PINS_MAX_PER_FILE; index++) {
+    await directRpc("viewer-state.pin", { ...offlineDoc, index, pin: { revision: offlineRevision } });
+  }
+  await directRpc("documents-view.write", { layout: "wide", view: "list" });
+  const outboxKey = "paseo-doc-viewer:outbox:v1:default";
+  const queued = () => page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "[]"), outboxKey);
+  let offline = true;
+  const offlineWrites = new Set(["viewer-state.write", "viewer-state.pin", "viewer-state.review", "viewer-state.opened", "documents-view.write"]);
+  await page.route("**/rpc", async (route) => {
+    if (offline && offlineWrites.has(route.request().postDataJSON().method)) await route.abort("internetdisconnected");
+    else await route.continue();
+  });
+  await page.setViewportSize({ width: 1100, height: 1000 });
+  await page.goto(`http://127.0.0.1:${port}`);
+  const offlineReport = page.getByRole("button", { name: offlineDoc.path, exact: true });
+  await offlineReport.click();
+  for (const number of ["51", "52"]) {
+    await pageField(page).fill(number);
+    await pageField(page).press("Enter");
+    await expect(pageField(page)).toHaveValue(number);
+  }
+  await expect.poll(async () => (await queued()).filter((op) => op.kind === "position" && op.path === offlineDoc.path).map((op) => op.position.index)).toEqual([51]);
+  await markReviewed.click();
+  await expect(markReviewed).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "Page map", exact: true }).click();
+  await page.getByRole("button", { name: "Pin page 52", exact: true }).click();
+  const pinLabel = page.getByRole("textbox", { name: "Pin label", exact: true });
+  await pinLabel.fill("Offline bookmark");
+  const savePin = page.getByRole("button", { name: "Save pin", exact: true });
+  await savePin.click();
+  await expect.poll(() => page.evaluate(() => window.__toasts.at(-1))).toContain(`Up to ${PINS_MAX_PER_FILE} pins`);
+  expect((await queued()).some((op) => op.kind === "pin")).toBe(false);
+  await page.getByRole("button", { name: "Remove pin on page 1", exact: true }).click();
+  await savePin.click();
+  const offlinePin = page.getByRole("button", { name: "Open pin: Page 52, Offline bookmark", exact: true });
+  await expect(offlinePin).toBeVisible();
+  await page.reload();
+  await offlineReport.click();
+  await expect(pageField(page)).toHaveValue("52");
+  await expect(markReviewed).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "Page map", exact: true }).click();
+  await expect(offlinePin).toBeVisible();
+  await showDocuments(page);
+  await viewButton("Details view").click();
+  await viewButton("Previews view").click();
+  await expect(viewButton("Previews view")).toHaveAttribute("aria-pressed", "true");
+  await page.reload();
+  await showDocuments(page);
+  await expect(viewButton("Previews view")).toHaveAttribute("aria-pressed", "true");
+  const reconnect = await rpcCallCount();
+  offline = false;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect.poll(queued).toEqual([]);
+  expect(await rpcCallsFrom(reconnect, "documents-view.write")).toEqual([true]);
+  expect(await directRpc("viewer-state.read", offlineDoc)).toMatchObject({
+    saved: { position: { index: 51 } },
+    review: { revision: offlineRevision },
+    pins: expect.arrayContaining([{ index: 51, label: "Offline bookmark", revision: offlineRevision }]),
+  });
+  expect(await directRpc("documents-view.read", {})).toMatchObject({ views: { wide: "previews" } });
   expect(failures).toEqual([]);
-  console.log("Browser checks passed: continuous PDF column (height final before page images, page field and Add note follow scrolling), persisted page/zoom/sheet, Ctrl+wheel pinch zoom with plain wheel scrolling, reset, scoped find shortcut, PDF/Word/grid find navigation, Word table fills its card, cell inspector, record cards, bounded issue check, original-file download bytes, WAV decoding/playback, WebM audio-track playback, visible media/animation/download loading with cancel and navigation, stale-query/cancel/slow-position races, PDF page map (visible-first, at most two thumbnail requests, current page marked, open page, close stops requests), page pins (label, revisit after reopen, may need checking after rewrite, confirm, remove), review marks (explicit only, one button name in both states, Documents status, Needs review and New filters, rewrite race), Documents times read again on focus, New cleared by opening until the file changes, first-run tips (Next, Skip, Done, kept dismissed after reload, reopen, phone fit), review notes (collect, edit, preview, copy, busy preselected agent, stale, send, empty editor moved off a removed slide or page, attach cleared when stale), phone toolbar fit, JSON Lines (named columns, full value and copy, record JSON, invalid-line issues, find), turn card settings link (desktop, 390 px fit, fallback hint), turn card thumbnails, Opened pill and document stepper (desktop, phone row, per-document reset), turn card folder rows (collapsed checkout and new folder, Show and Hide under one name with aria-expanded, thumbnails and stepper only once shown, phone fit), kind colors and their setting, filter chip icons (status and type glyphs, hidden from screen readers, phone scroll, sidebar fit), view switch (beside search, kept per layout class, last press wins over a late answer, phone fit), Details (columns, phone rows), Previews (tiles with page count, rows for other kinds, sidebar rows, phone columns), Tree (folders first, counts, folder chains that stay open when a file splits them, tree items with levels, toggle, Space on rows, Expand all and Collapse all, search opens matches, folder siblings for the stepper, PDFs read in Documents with the stepper and in sidebar width, kept per layout class, sidebar row, phone fit), empty Documents saying what the scan did not reach, every kind read in Documents (sidebar fit, Previous and Next across kinds, Open full view with folder siblings, Back keeps search, type filter, New and Needs review, collapsed headings and scroll), first-open chooser (wide only, 320 pt fit, saved, asked once), open routing (phones full screen, Side by side in the explorer, Auto from 1,100 pt), the standalone screen stepping in place and Show beside chat (desktop only), hosts with openFile (turn cards, Documents, the tab stepper and the standalone screen open file tabs, images left to Paseo, no chooser or Documents reader, phones), one toolbar row at 320 pt, Paseo 0.13.0 file panel (PDF and Word by absolute path at phone and 320 pt widths, first PDF page two calls away without doc.locate, no chooser or Documents header, outside the workspace, file change notifications, deletion and recovery, symlink retargeting, draft preservation, watcher cleanup, light theme, no whole-file reads or tab writes).");
+  console.log("Browser checks passed: offline viewer state across reload and reconnect, pin limit preflight, continuous PDF column (height final before page images, page field and Add note follow scrolling), persisted page/zoom/sheet, Ctrl+wheel pinch zoom with plain wheel scrolling, reset, scoped find shortcut, PDF/Word/grid find navigation, Word table fills its card, cell inspector, record cards, bounded issue check, original-file download bytes, WAV decoding/playback, WebM audio-track playback, visible media/animation/download loading with cancel and navigation, stale-query/cancel/slow-position races, PDF page map (visible-first, at most two thumbnail requests, current page marked, open page, close stops requests), page pins (label, revisit after reopen, may need checking after rewrite, confirm, remove), review marks (explicit only, one button name in both states, Documents status, Needs review and New filters, rewrite race), Documents times read again on focus, New cleared by opening until the file changes, first-run tips (Next, Skip, Done, kept dismissed after reload, reopen, phone fit), review notes (collect, edit, preview, copy, busy preselected agent, stale, send, empty editor moved off a removed slide or page, attach cleared when stale), phone toolbar fit, JSON Lines (named columns, full value and copy, record JSON, invalid-line issues, find), turn card settings link (desktop, 390 px fit, fallback hint), turn card thumbnails, Opened pill and document stepper (desktop, phone row, per-document reset), turn card folder rows (collapsed checkout and new folder, Show and Hide under one name with aria-expanded, thumbnails and stepper only once shown, phone fit), kind colors and their setting, filter chip icons (status and type glyphs, hidden from screen readers, phone scroll, sidebar fit), view switch (beside search, kept per layout class, last press wins over a late answer, phone fit), Details (columns, phone rows), Previews (tiles with page count, rows for other kinds, sidebar rows, phone columns), Tree (folders first, counts, folder chains that stay open when a file splits them, tree items with levels, toggle, Space on rows, Expand all and Collapse all, search opens matches, folder siblings for the stepper, PDFs read in Documents with the stepper and in sidebar width, kept per layout class, sidebar row, phone fit), empty Documents saying what the scan did not reach, every kind read in Documents (sidebar fit, Previous and Next across kinds, Open full view with folder siblings, Back keeps search, type filter, New and Needs review, collapsed headings and scroll), first-open chooser (wide only, 320 pt fit, saved, asked once), open routing (phones full screen, Side by side in the explorer, Auto from 1,100 pt), the standalone screen stepping in place and Show beside chat (desktop only), hosts with openFile (turn cards, Documents, the tab stepper and the standalone screen open file tabs, images left to Paseo, no chooser or Documents reader, phones), one toolbar row at 320 pt, Paseo 0.13.0 file panel (PDF and Word by absolute path at phone and 320 pt widths, first PDF page two calls away without doc.locate, no chooser or Documents header, outside the workspace, file change notifications, deletion and recovery, symlink retargeting, draft preservation, watcher cleanup, light theme, no whole-file reads or tab writes).");
 } catch (error) { await saveFailure(); throw timedOut ? new Error(overLimit, { cause: error }) : error; } finally { await cleanUp(); }

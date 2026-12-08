@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { pinStatus } from "../client/pins";
+import { applyPendingPins, pinStatus } from "../client/pins";
 import { readViewerState, setPin, ViewerStateStore } from "../server/viewer-state";
 import { PIN_LABEL_MAX_CHARS, PINS_MAX_PER_FILE } from "../shared/limits";
 import { viewerStatePinRpc } from "../shared/rpc";
@@ -50,6 +50,15 @@ describe("page pins", () => {
     expect(viewerStatePinRpc.input.safeParse({ ...input, pin: { revision: "r".repeat(65) } }).success).toBe(false);
     expect(viewerStatePinRpc.input.safeParse({ ...input, pin: null }).success).toBe(true);
     await expect(setPin(new ViewerStateStore(workspace()), workspace(), "../x.pdf", 0, { revision: "r" })).rejects.toThrow(/outside/);
+  });
+
+  it("projects pin additions, edits and removals in page order", () => {
+    const base = [{ index: 8, revision: "r1" }, { index: 2, revision: "r1" }];
+    const pending = new Map([[8, { label: " Updated ", revision: "r2" }], [2, null], [1, { revision: "r2" }]]);
+    expect(applyPendingPins(base, pending)).toEqual([
+      { index: 1, revision: "r2" }, { index: 8, label: "Updated", revision: "r2" },
+    ]);
+    expect(base).toHaveLength(2);
   });
 
   it("tells the user when a pin may need checking or its page is gone", () => {

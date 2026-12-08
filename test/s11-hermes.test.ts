@@ -43,7 +43,7 @@ async function clientBundle(): Promise<string> {
   return compiled.clientBundle;
 }
 
-function hermesProgram(bundle: string): string {
+function hermesProgram(bundle: string, outboxBundle: string): string {
   return `
 var log = print;
 function noop() { return null; }
@@ -54,7 +54,7 @@ var chain = new Proxy(function () {}, {
   apply: function () { return chain; }
 });
 var host = {
-  "react": { createElement: noop, useState: function (v) { return [v, noop]; }, useEffect: noop, useLayoutEffect: noop, useRef: function (v) { return { current: v }; }, useMemo: function (f) { return f(); }, useCallback: function (f) { return f; }, useReducer: function (r, s) { return [s, noop]; }, memo: function (c) { return c; } },
+  "react": { createContext: function () { return {}; }, createElement: noop, useState: function (v) { return [v, noop]; }, useEffect: noop, useLayoutEffect: noop, useRef: function (v) { return { current: v }; }, useMemo: function (f) { return f(); }, useCallback: function (f) { return f; }, useReducer: function (r, s) { return [s, noop]; }, memo: function (c) { return c; } },
   "react/jsx-runtime": { jsx: noop, jsxs: noop, Fragment: "Fragment" },
   "react-native": { Platform: { OS: "ios", select: function (o) { return o.ios !== undefined ? o.ios : o.default; } }, StyleSheet: { create: function (s) { return s; } }, View: "View", Text: "Text", Image: "Image", ScrollView: "ScrollView", Pressable: "Pressable", ActivityIndicator: "ActivityIndicator", PixelRatio: { get: function () { return 3; } }, useWindowDimensions: function () { return { width: 390, height: 844 }; }, Dimensions: { get: function () { return { width: 390, height: 844 }; } } },
   "@tanstack/react-query": { useQuery: noop, useQueryClient: noop, useInfiniteQuery: noop },
@@ -76,6 +76,11 @@ var subscription = { subscribe: function (observer) { observer.snapshot({ entrie
 var paseo = { workspaces: { list: function () { return Promise.resolve({ entries: [], subscription: subscription }); } } };
 function addHeaderButton(c) { registered.header.push(c); return { update: noop, remove: noop }; }
 var cleanup = setup({ addScreen: record("screen"), addCommandCenterItem: record("cc"), addWorkspacePanel: record("panel"), addFilePanel: record("filePanel"), addSlashCommand: record("slash"), addTimelineRenderer: record("timeline"), addSettingsScreen: record("settings"), addHeaderButton: addHeaderButton, openScreen: function (input) { opened.push(input); }, openPanel: function (id, options) { opened.push({ panel: id, options: options }); }, paseo: paseo, rpc: function (contract) { return Promise.resolve(contract.name === "docs.any" ? { found: true } : { entries: [{ path: "a.pdf" }] }); } });
+var openOutbox = evaluate(${JSON.stringify(outboxBundle)})(hostRequire).viewerStateOutbox;
+var queue = openOutbox("hermes");
+queue.enqueue({ kind: "opened", workspaceId: "ws", path: "a.pdf", revision: "r1" });
+var reopened = evaluate(${JSON.stringify(outboxBundle)})(hostRequire).viewerStateOutbox("hermes");
+log(JSON.stringify({ step: "outbox", storage: typeof globalThis.localStorage, queued: Array.from(reopened.getSnapshot().values()) }));
 var opened = [];
 var context = {
   args: "", context: "workspace", workspace: { id: "ws" },
@@ -102,12 +107,16 @@ describe("S11: client bundle runs on the Hermes VM", () => {
   }, 120_000);
 
   it.skipIf(!HERMES)(`S11: Hermes evaluates the bundle, runs contribute, and the /doc slash command opens the newest document${HERMES ? "" : ` (${NO_HERMES})`}`, async () => {
-    const file = join(workspace(), "harness.js");
-    writeFileSync(file, hermesProgram(await clientBundle()));
+    const dir = workspace();
+    const file = join(dir, "harness.js");
+    const outbox = join(dir, "outbox.ts");
+    writeFileSync(outbox, `export { viewerStateOutbox } from ${JSON.stringify(join(PLUGIN_ROOT, "client/viewer-state-outbox.ts"))};`);
+    writeFileSync(file, hermesProgram(await clientBundle(), await compileLikePaseo("client", outbox)));
     const result = spawnSync(HERMES!, [file], { encoding: "utf8" });
     expect(result.stderr).toBe("");
     const steps = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
     expect(steps).toEqual([
+      { step: "outbox", storage: "undefined", queued: [{ kind: "opened", workspaceId: "ws", path: "a.pdf", revision: "r1" }] },
       { step: "contribute", cleanup: "function", screens: 2, commands: 3, panels: 1, filePanels: 1, slash: 1, timeline: ["turn-docs@1", "turn-docs@2"], settings: 1, title: "main.pdf · report" },
       { step: "slash", opened: [{ screenId: "document", params: { workspaceId: "ws", path: "b/new.pdf" } }], headerButtons: ["ws:FileText"] },
     ]);

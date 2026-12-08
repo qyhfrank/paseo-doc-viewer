@@ -41,10 +41,22 @@ describe("durable viewer positions", () => {
     const reopened = new ViewerStateStore(directory);
     expect(await reopened.read("one")).toMatchObject({ position });
     await reopened.write("one", null);
-    expect(await reopened.read("one")).toBeNull();
+    expect(await reopened.read("one")).toEqual({ positionUpdatedAt: expect.any(Number), touched: expect.any(Number) });
     expect(await reopened.read("two")).toMatchObject({ position: { index: 9 } });
-    expect(JSON.parse(readFileSync(join(directory, "positions.json"), "utf8")).entries.two).toEqual({ position: { ...position, index: 9 }, touched: expect.any(Number) });
+    expect(JSON.parse(readFileSync(join(directory, "positions.json"), "utf8")).entries.two).toEqual({ position: { ...position, index: 9 }, positionUpdatedAt: expect.any(Number), touched: expect.any(Number) });
     if (posix) expect(statSync(join(directory, "positions.json")).mode & 0o777).toBe(0o600);
+  });
+  it("keeps a reset timestamp and accepts an old client writing without a timestamp", async () => {
+    const directory = workspace();
+    const store = new ViewerStateStore(directory);
+    expect(await store.write("doc", position, 90)).toEqual({ saved: true });
+    expect(await store.write("doc", null, 100)).toEqual({ saved: true });
+    const reopened = new ViewerStateStore(directory);
+    expect(await reopened.write("doc", position, 95)).toEqual({ saved: false });
+    expect(await reopened.read("doc")).toEqual({ positionUpdatedAt: 100, touched: expect.any(Number) });
+    expect(await reopened.write("doc", position)).toEqual({ saved: true });
+    expect(await reopened.read("doc")).toMatchObject({ position, positionUpdatedAt: expect.any(Number) });
+    expect((await reopened.read("doc"))!.positionUpdatedAt).toBeGreaterThan(100);
   });
   it("recovers from corrupt state, rejects invalid positions, and caps retention", async () => {
     const directory = workspace({ "positions.json": "broken" });

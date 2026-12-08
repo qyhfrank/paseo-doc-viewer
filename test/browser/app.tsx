@@ -9,6 +9,7 @@ import { setHostClient } from "../../client/host-client";
 import { createDocumentRouting } from "../../client/open-target";
 import { createPanelReader } from "../../client/panel-reader";
 import { ReviewScreen } from "../../client/review-screen";
+import { startViewerStateOutbox } from "../../client/viewer-state-outbox";
 import { createDocumentScreen } from "../../client/standalone-screen";
 import { createTurnDocsCard, legacyTurnDocsCard } from "../../client/turn-docs-card";
 import { viewerSettingsRpc } from "../../shared/settings";
@@ -104,6 +105,7 @@ const tab = { setModified: (modified: boolean) => fileCalls.push(`setModified(${
 let filePanel: PluginFilePanelContribution | null = null;
 addFilePanel({ addFilePanel: (contribution: PluginFilePanelContribution) => { filePanel = contribution; return () => {}; } } as any, FilePanelReader);
 function App() {
+  useEffect(() => startViewerStateOutbox(), []);
   const [path, setPath] = useState("statement.pdf");
   const [siblings, setSiblings] = useState<string | undefined>(undefined);
   const [turnDocs, setTurnDocs] = useState<unknown>(null);

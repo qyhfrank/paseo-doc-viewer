@@ -13,6 +13,8 @@ export const SHEET_KINDS = ["xlsx", "csv", "jsonl", "parquet"] as const;
 export type SheetKind = (typeof SHEET_KINDS)[number];
 
 const documentRef = { workspaceId: z.string().min(1), path: z.string().min(1) };
+const positionUpdatedAt = z.number().finite().nonnegative().optional();
+const savedPosition = z.object({ position: viewerPosition, updatedAt: positionUpdatedAt }).nullable();
 const password = z.string().min(1).max(1024).optional();
 const revision = z.string();
 const animationMimeType = z.enum(["image/gif", "image/webp"]);
@@ -28,7 +30,7 @@ const encodedImage = z.object({
 const opened = {
   revision,
   path: z.string().min(1),
-  saved: z.object({ position: viewerPosition }).nullable().optional(),
+  saved: savedPosition.optional(),
 };
 // Consecutive pages of one size, in points.
 const pageSizeRun = z.object({ count: z.number().int().positive(), width: z.number().positive(), height: z.number().positive() });
@@ -392,10 +394,10 @@ export type DocSearchOutput = RpcOutput<typeof docSearchRpc>;
 
 export const viewerStateReadRpc = defineRpc({
   name: "viewer-state.read", input: z.object(documentRef),
-  output: z.object({ saved: z.object({ position: viewerPosition }).nullable(), pins: pagePins, review: reviewMark.nullable() }),
+  output: z.object({ saved: savedPosition, pins: pagePins, review: reviewMark.nullable() }),
 });
 export const viewerStateWriteRpc = defineRpc({
-  name: "viewer-state.write", input: z.object({ ...documentRef, position: viewerPosition.nullable() }),
+  name: "viewer-state.write", input: z.object({ ...documentRef, position: viewerPosition.nullable(), updatedAt: positionUpdatedAt }),
   output: z.object({ saved: z.boolean() }),
 });
 export const viewerStatePinRpc = defineRpc({

@@ -5,7 +5,7 @@ import { reviewStatus } from "../client/review";
 import { listRecent, openDocument } from "../server/documents";
 import { markReviewed, readViewerState, ViewerStateStore } from "../server/viewer-state";
 import { filterEntries } from "../shared/browse";
-import { docsRecentRpc, viewerStateReviewRpc } from "../shared/rpc";
+import { docsRecentRpc, viewerStateReadRpc, viewerStateReviewRpc, viewerStateWriteRpc } from "../shared/rpc";
 import { workspace } from "./helpers";
 
 beforeEach(() => vi.useFakeTimers({ toFake: ["Date"] }));
@@ -83,4 +83,18 @@ describe("changed since explicitly reviewed", () => {
     expect(reviewStatus({ revision: "r1", at: 1 }, "r1")).toBe("reviewed");
     expect(reviewStatus({ revision: "r1", at: 1 }, "r2")).toBe("changed");
   });
+});
+
+
+it("accepts legacy positions and only finite, nonnegative position timestamps on the wire", () => {
+  const position = { type: "grid", sheet: 0, rowOffset: 0, columnOffset: 0 };
+  const write = { workspaceId: "ws", path: "report.csv", position };
+  const marks = { saved: { position }, pins: [], review: null };
+  expect(viewerStateWriteRpc.input.parse(write)).toEqual(write);
+  expect(viewerStateReadRpc.output.parse(marks)).toEqual(marks);
+  expect(viewerStateReadRpc.output.parse({ ...marks, saved: { position, updatedAt: 0 } }).saved?.updatedAt).toBe(0);
+  for (const updatedAt of [-1, Infinity, NaN, "1"]) {
+    expect(viewerStateWriteRpc.input.safeParse({ ...write, updatedAt }).success).toBe(false);
+    expect(viewerStateReadRpc.output.safeParse({ ...marks, saved: { position, updatedAt } }).success).toBe(false);
+  }
 });

@@ -19,6 +19,7 @@ import { TreeActions, TreeList, useTreeExpansion } from "./documents-tree";
 import { ALL_COLLAPSED, ALL_EXPANDED, folderFiles, folderTree, holdOpenChains, isExpanded, setExpanded, treeRows } from "./folder-tree";
 import { type PreviewRow, previewRowKey, previewRows, visibleTilePaths } from "./previews";
 import { useDocumentView, VIEW_OPTIONS } from "./documents-view";
+import { useViewerStateHost } from "./use-viewer-marks";
 import { recentQueryOptions } from "./queries";
 import { type BrowseRow, browseRows, DOCUMENT_SCREEN_ID, documentScreen, emptyDetail, entryLabel, fetchRecent, filterChips, noMatchDetail, type RecentEntry, recentCuts, truncationNotice, unsupportedDetail } from "./recent";
 import { siblingWindow } from "./siblings";
@@ -169,7 +170,8 @@ function DocumentsList({
   const [needsReview, setNeedsReview] = useState(false);
   const [newOnly, setNewOnly] = useState(false);
   const [collapsed, setCollapsed] = useState(NO_GROUPS);
-  const [view, setView] = useDocumentView(layoutClass(layout.compact));
+  useViewerStateHost(host?.id);
+  const [view, setView] = useDocumentView(layoutClass(layout.compact), host?.id);
   const [width, setWidth] = useState(0);
   // Every return below measures: react-native-web starts observing a View only if it mounts with onLayout,
   // and React keeps the loading state's View for the list.

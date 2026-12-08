@@ -14,6 +14,7 @@ import { revisionOf } from "./revision";
 // the file New again until it has a different revision.
 const record = z.object({
   position: viewerPosition.optional(),
+  positionUpdatedAt: z.number().nonnegative().optional(),
   pins: pagePins.optional(),
   review: reviewMark.optional(),
   opened: z.object({ revision: documentRevision, at: z.number() }).optional(),
@@ -99,18 +100,24 @@ export class ViewerStateStore {
     });
   }
 
-  write(key: string, position: ViewerPosition | null): Promise<void> {
-    return this.update(key, (current) => ({ ...current, position: position ? mergeZooms(current?.position, position) : undefined })).then(() => {});
+  write(key: string, position: ViewerPosition | null, updatedAt?: number): Promise<{ saved: boolean }> {
+    return this.update(key, (current) => {
+      if (updatedAt !== undefined && current?.positionUpdatedAt !== undefined && updatedAt < current.positionUpdatedAt) return undefined;
+      return { ...current, position: position ? mergeZooms(current?.position, position) : undefined, positionUpdatedAt: updatedAt ?? Date.now() };
+    }).then((entry) => ({ saved: entry !== undefined }));
   }
 
   // Applies one change to a document's record inside the queue; a record left empty is removed.
-  update(key: string, change: (current: Entry | null) => Entry): Promise<Entry | null> {
+  update(key: string, change: (current: Entry | null) => Entry | undefined): Promise<Entry | null | undefined> {
     return this.queue(() => this.locked(async () => {
       const data = await this.load();
       const existing = data.entries[key];
       const { touched: _touched, ...current } = existing ?? { touched: 0 };
-      const next = record.parse({ ...change(existing ? current : null), touched: Date.now() });
-      const empty = next.position === undefined && !next.pins?.length && next.review === undefined && next.opened === undefined;
+      const changed = change(existing ? current : null);
+      if (changed === undefined) return undefined;
+      const next = record.parse({ ...changed, touched: Date.now() });
+      // A cleared position still needs its timestamp to reject an older offline write.
+      const empty = next.position === undefined && next.positionUpdatedAt === undefined && !next.pins?.length && next.review === undefined && next.opened === undefined;
       if (empty) delete data.entries[key];
       else data.entries[key] = next;
       const entries = Object.entries(data.entries).sort((a, b) => b[1].touched - a[1].touched).slice(0, MAX_ENTRIES);
@@ -226,7 +233,8 @@ export const viewerStateStore = new ViewerStateStore(stateDirectory());
 
 export async function readViewerState(store: ViewerStateStore, root: string, path: string) {
   const saved = await store.read(await store.key(root, path));
-  return { saved: saved?.position ? { position: saved.position } : null, pins: saved?.pins ?? [], review: saved?.review ?? null };
+  const updatedAt = saved?.positionUpdatedAt;
+  return { saved: saved?.position ? { position: saved.position, ...(updatedAt === undefined ? {} : { updatedAt }) } : null, pins: saved?.pins ?? [], review: saved?.review ?? null };
 }
 
 // Marks only the revision the user was shown; if the file has moved on, the earlier mark stays.

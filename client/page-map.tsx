@@ -136,8 +136,8 @@ function PinSection({ pins, active, revision, count, compact, theme, styles, onO
 }) {
   const [label, setLabel] = useState<string | null>(null);
   const activePin = pins.pins.find((pin) => pin.index === active);
-  const save = async () => {
-    if (label !== null && (await pins.setPin(active, { label, revision }))) setLabel(null);
+  const save = () => {
+    if (label !== null && pins.setPin(active, { label, revision })) setLabel(null);
   };
   return (
     <View style={{ gap: 8, paddingHorizontal: styles.gutter, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: theme.colors.border }}>
@@ -145,7 +145,7 @@ function PinSection({ pins, active, revision, count, compact, theme, styles, onO
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <ToolbarButton theme={theme} styles={styles} icon="Bookmark" label={activePin ? `Edit pin on page ${active + 1}` : `Pin page ${active + 1}`}
             disabled={!pins.ready} onPress={() => setLabel(activePin?.label ?? "")} />
-          {pins.failed ? <Text style={styles.muted}>Pins are unavailable right now</Text> : null}
+          {pins.failed ? <Text style={styles.muted}>Saved pins are unavailable right now</Text> : null}
         </View>
       ) : (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -162,14 +162,14 @@ function PinSection({ pins, active, revision, count, compact, theme, styles, onO
             style={{ flex: 1, minWidth: 0, height: styles.inputHeight, paddingHorizontal: 8, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6,
               backgroundColor: theme.colors.surface1, color: theme.colors.foreground, fontSize: compact ? 16 : 13, outlineWidth: 0 }}
           />
-          <ToolbarButton theme={theme} styles={styles} label="Save pin" disabled={pins.saving} onPress={() => void save()} />
+          <ToolbarButton theme={theme} styles={styles} label="Save pin" onPress={save} />
           <ToolbarButton theme={theme} styles={styles} label="Cancel" onPress={() => setLabel(null)} />
         </View>
       )}
       {pins.pins.length > 0 ? (
         <ScrollView style={{ flexGrow: 0, maxHeight: compact ? 150 : 200 }} contentContainerStyle={{ gap: 6 }} accessibilityLabel="Pinned pages">
           {pins.pins.map((pin) => (
-            <PinRow key={pin.index} pin={pin} revision={revision} count={count} saving={pins.saving} theme={theme} styles={styles}
+            <PinRow key={pin.index} pin={pin} revision={revision} count={count} theme={theme} styles={styles}
               onOpen={() => onOpen(pin.index)}
               onConfirm={() => void pins.setPin(pin.index, { label: pin.label, revision })}
               onRemove={() => void pins.setPin(pin.index, null)} />
@@ -182,11 +182,10 @@ function PinSection({ pins, active, revision, count, compact, theme, styles, onO
 
 const PIN_NOTE = { current: null, changed: "May need checking: the file changed since this pin was saved", missing: "This page no longer exists" } as const;
 
-function PinRow({ pin, revision, count, saving, theme, styles, onOpen, onConfirm, onRemove }: {
+function PinRow({ pin, revision, count, theme, styles, onOpen, onConfirm, onRemove }: {
   pin: PagePin;
   revision: string;
   count: number;
-  saving: boolean;
   theme: PluginTheme;
   styles: Styles;
   onOpen(): void;
@@ -214,9 +213,9 @@ function PinRow({ pin, revision, count, saving, theme, styles, onOpen, onConfirm
         </View>
       </Pressable>
       {status === "changed" ? (
-        <ToolbarButton theme={theme} styles={styles} icon="Check" accessibilityLabel={`Confirm pin on ${page.toLowerCase()}`} disabled={saving} onPress={onConfirm} />
+        <ToolbarButton theme={theme} styles={styles} icon="Check" accessibilityLabel={`Confirm pin on ${page.toLowerCase()}`} onPress={onConfirm} />
       ) : null}
-      <ToolbarButton theme={theme} styles={styles} icon="X" accessibilityLabel={`Remove pin on ${page.toLowerCase()}`} disabled={saving} onPress={onRemove} />
+      <ToolbarButton theme={theme} styles={styles} icon="X" accessibilityLabel={`Remove pin on ${page.toLowerCase()}`} onPress={onRemove} />
     </View>
   );
 }

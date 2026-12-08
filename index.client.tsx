@@ -14,20 +14,23 @@ import { DOCUMENT_SCREEN_ID, DOCUMENTS_PANEL_ID, openByPath, openMostRecent, SET
 import { REVIEW_SCREEN_ID, reviewScreen } from "./client/review-note";
 import { ReviewScreen } from "./client/review-screen";
 import { ViewerSettings } from "./client/settings-screen";
+import { startViewerStateOutbox, wakeOnRpcSuccess } from "./client/viewer-state-outbox";
 import { createTurnDocsCard, legacyTurnDocsCard } from "./client/turn-docs-card";
 import { TURN_DOCS_KIND, turnDocsSchema, turnDocsV1Schema } from "./shared/turn-docs";
 
 export default function contribute(client: PluginClientContext) {
   setHostClient(client);
+  const rpc = wakeOnRpcSuccess(client.rpc.bind(client));
   const reader = createPanelReader();
   const { openDocument, showDocuments, showBesideChat } = createDocumentRouting({
     openFile: openFileOf(client),
     openScreen: (input) => client.openScreen(input),
     openPanel: (id, options) => client.openPanel(id, options),
-    readSettings: () => client.rpc(viewerSettingsRpc.read, {}),
+    readSettings: () => rpc(viewerSettingsRpc.read, {}),
     windowWidth: () => Dimensions.get("window").width,
   }, reader);
   const cleanups = [
+    startViewerStateOutbox(),
     client.addScreen({ id: DOCUMENT_SCREEN_ID, title: documentTitle, Component: createDocumentScreen(showBesideChat) }),
     client.addCommandCenterItem({
       id: "open-recent-document",
@@ -35,7 +38,7 @@ export default function contribute(client: PluginClientContext) {
       icon: "FileText",
       keywords: ["pdf", "docx", "xlsx", "csv", "tsv", "jsonl", "ndjson", "parquet", "pptx", "viewer", "latest", "mp3", "m4a", "wav", "flac", "audio", "video"],
       context: "workspace",
-      onSelect: (context) => openMostRecent({ ...context, openScreen: openDocument, openPanel: () => showDocuments(context.workspace.id) }),
+      onSelect: (context) => openMostRecent({ ...context, rpc: wakeOnRpcSuccess(context.rpc), openScreen: openDocument, openPanel: () => showDocuments(context.workspace.id) }),
     }),
     client.addCommandCenterItem({
       id: "show-documents",
@@ -57,9 +60,9 @@ export default function contribute(client: PluginClientContext) {
       description: "Open a document in the viewer, or the newest PDF, Word, spreadsheet or slide file",
       argumentHint: "[path]",
       context: "workspace",
-      onSubmit: (context) => openByPath({ ...context, openScreen: openDocument, openPanel: () => showDocuments(context.workspace.id) }),
+      onSubmit: (context) => openByPath({ ...context, rpc: wakeOnRpcSuccess(context.rpc), openScreen: openDocument, openPanel: () => showDocuments(context.workspace.id) }),
     }),
-    addDocumentsHeaderButtons(client, showDocuments),
+    addDocumentsHeaderButtons({ ...client, rpc }, showDocuments),
     client.addScreen({ id: REVIEW_SCREEN_ID, title: "Review notes", Component: ReviewScreen }),
     client.addCommandCenterItem({
       id: "show-review-notes",
@@ -69,7 +72,7 @@ export default function contribute(client: PluginClientContext) {
       context: "workspace",
       onSelect: ({ openScreen, workspace }) => openScreen(reviewScreen(workspace.id)),
     }),
-    ...turnDocsRenderers(client, openDocument, showDocuments),
+    ...turnDocsRenderers(client, rpc, openDocument, showDocuments),
     client.addSettingsScreen({ id: SETTINGS_SCREEN_ID, title: "Document viewer", icon: "FileText", Component: ViewerSettings }),
     addFilePanel(client, FilePanelReader),
   ];
@@ -80,12 +83,12 @@ export default function contribute(client: PluginClientContext) {
 }
 
 // Renderers match the exact version. Cards without folder rows are still written as version 1 (TurnDocsRow).
-function turnDocsRenderers(client: PluginClientContext, openDocument: DocumentOpener, showDocuments: (workspaceId: string) => void) {
+function turnDocsRenderers(client: PluginClientContext, rpc: PluginClientContext["rpc"], openDocument: DocumentOpener, showDocuments: (workspaceId: string) => void) {
   const Card = createTurnDocsCard({
     openDocument,
     showDocuments,
     openSettings: (...args) => client.openSettings(...args),
-    rpc: client.rpc.bind(client),
+    rpc,
   });
   return [
     client.addTimelineRenderer({ kind: TURN_DOCS_KIND, version: 1, schema: turnDocsV1Schema, Component: legacyTurnDocsCard(Card) }),

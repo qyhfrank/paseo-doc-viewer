@@ -1,76 +1,87 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
-import { errorText } from "../shared/errors";
-import { viewerStateOpenedRpc, viewerStatePinRpc, viewerStateReadRpc, viewerStateReviewRpc, type ViewerStateReadOutput } from "../shared/rpc";
-import { openedMarks } from "./opened-marks";
+import { useContext, useEffect, useRef } from "react";
+import { ERROR_MESSAGES, errorText } from "../shared/errors";
+import { PINS_MAX_PER_FILE } from "../shared/limits";
+import { documentsViewWriteRpc, viewerStateOpenedRpc, viewerStatePinRpc, viewerStateReadRpc, viewerStateReviewRpc, viewerStateWriteRpc, type ViewerStateReadOutput } from "../shared/rpc";
+import { applyPendingPins } from "./pins";
 import { viewerMarksQueryKey } from "./queries";
+import { connectViewerStateHost, operationKey, useViewerStateSnapshot, ViewerStateHost, viewerStateOutbox, type ViewerStateOperation } from "./viewer-state-outbox";
+
+type PendingPin = Extract<ViewerStateOperation, { kind: "pin" }>["pin"];
+
+function pinsFor(snapshot: ReadonlyMap<string, ViewerStateOperation>, workspaceId: string, path: string) {
+  const pending = new Map<number, PendingPin>();
+  for (const op of snapshot.values()) {
+    if (op.kind === "pin" && op.workspaceId === workspaceId && op.path === path) pending.set(op.index, op.pin);
+  }
+  return pending;
+}
 
 // Pins and the review mark for one document; the reading position arrives with doc.open.
 export function useViewerMarks(workspaceId: string, path: string) {
+  const hostId = useContext(ViewerStateHost);
+  const outbox = viewerStateOutbox(hostId);
+  const snapshot = useViewerStateSnapshot(hostId);
   const read = useRpc(viewerStateReadRpc);
-  const pin = useRpc(viewerStatePinRpc);
-  const review = useRpc(viewerStateReviewRpc);
   const queryClient = useQueryClient();
   const toast = useToast();
-  const [saving, setSaving] = useState(false);
   const queryKey = viewerMarksQueryKey(workspaceId, path);
   const marks = useQuery({ queryKey, queryFn: () => read({ workspaceId, path }), staleTime: 10_000, retry: false });
-  const merge = (change: Partial<ViewerStateReadOutput>) =>
-    queryClient.setQueryData(queryKey, (current: ViewerStateReadOutput | undefined) => (current ? { ...current, ...change } : current));
-  const saveWith = async (run: () => Promise<void>, fallback: string): Promise<boolean> => {
-    setSaving(true);
-    try {
-      await run();
-      return true;
-    } catch (error) {
-      toast.error(errorText(error) || fallback);
-      return false;
-    } finally {
-      setSaving(false);
-    }
-  };
+  const pending = pinsFor(snapshot, workspaceId, path);
+  const review = snapshot.get(operationKey("review", workspaceId, path));
   return {
-    pins: marks.data?.pins ?? [],
-    review: marks.data?.review ?? null,
-    ready: marks.data !== undefined,
-    failed: marks.error !== null,
-    saving,
-    setPin: (index: number, value: { label?: string; revision: string } | null) =>
-      saveWith(async () => {
-        merge(await pin({ workspaceId, path, index, pin: value }));
-      }, "Could not save the pin"),
-    setReview: (revision: string | null) =>
-      saveWith(async () => {
-        const answer = await review({ workspaceId, path, revision });
-        merge({ review: answer.review });
-        void queryClient.invalidateQueries({ queryKey: ["docs.recent", workspaceId] });
-        if (revision !== null && answer.revision !== revision) {
-          void queryClient.invalidateQueries({ queryKey: ["doc.open", workspaceId] });
-          toast.error("The file changed while it was open. Check the latest version, then mark it reviewed.");
-        }
-      }, "Could not save the review mark"),
+    pins: applyPendingPins(marks.data?.pins ?? [], pending),
+    review: review?.kind === "review"
+      ? review.revision === null ? null : { revision: review.revision, at: review.at }
+      : marks.data?.review ?? null,
+    ready: marks.data !== undefined || marks.isError || marks.isPaused || pending.size > 0 || review !== undefined,
+    failed: marks.isError && marks.data === undefined,
+    setPin: (index: number, pin: PendingPin) => {
+      const current = queryClient.getQueryData<ViewerStateReadOutput>(queryKey);
+      const pending = pinsFor(outbox.getSnapshot(), workspaceId, path);
+      pending.set(index, pin);
+      if (pin !== null && applyPendingPins(current?.pins ?? [], pending).length > PINS_MAX_PER_FILE) {
+        toast.error(errorText(ERROR_MESSAGES.tooManyPins(PINS_MAX_PER_FILE)));
+        return false;
+      }
+      outbox.enqueue({ kind: "pin", workspaceId, path, index, pin });
+      return true;
+    },
+    setReview: (revision: string | null) => {
+      outbox.enqueue({ kind: "review", workspaceId, path, revision, at: Date.now() });
+    },
   };
 }
 
-// Tells the server once per open which revision is on screen, so Documents stops calling the file
-// New until it changes again. A later revision shown by polling does not count as opening it.
-// Failure is quiet: the label staying is the only effect.
+// A later revision shown by polling does not count as opening the document again.
 export function useOpenedMark(workspaceId: string, path: string, revision: string) {
-  const mark = useRpc(viewerStateOpenedRpc);
-  const queryClient = useQueryClient();
+  const hostId = useContext(ViewerStateHost);
+  const outbox = viewerStateOutbox(hostId);
   const sent = useRef<string | null>(null);
   useEffect(() => {
-    const document = `${workspaceId}\0${path}`;
+    const document = operationKey("opened", workspaceId, path);
     if (sent.current === document) return;
     sent.current = document;
-    mark({ workspaceId, path, revision }).then(
-      ({ marked }) => {
-        if (marked) void queryClient.invalidateQueries({ queryKey: ["docs.recent", workspaceId] });
-        openedMarks.notify({ workspaceId, path });
-      },
-      () => {},
-    );
-  }, [mark, queryClient, workspaceId, path, revision]);
+    outbox.enqueue({ kind: "opened", workspaceId, path, revision });
+  }, [outbox, workspaceId, path, revision]);
+}
+
+
+// The SDK exposes a host's ID on its surfaces. Keep its transport after a tab closes.
+export function useViewerStateHost(hostId?: string) {
+  const position = useRpc(viewerStateWriteRpc);
+  const pin = useRpc(viewerStatePinRpc);
+  const review = useRpc(viewerStateReviewRpc);
+  const opened = useRpc(viewerStateOpenedRpc);
+  const view = useRpc(documentsViewWriteRpc);
+  const queryClient = useQueryClient();
+  const toast = useToast();
+  const latestToast = useRef(toast);
+  latestToast.current = toast;
+  const outbox = viewerStateOutbox(hostId);
+  useEffect(() => {
+    connectViewerStateHost(outbox, { position, pin, review, opened, view }, queryClient, (message) => latestToast.current.error(message));
+  }, [outbox, position, pin, review, opened, view, queryClient]);
 }

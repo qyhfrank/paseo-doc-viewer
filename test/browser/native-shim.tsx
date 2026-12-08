@@ -88,4 +88,6 @@ export const FlatList = ({ data, renderItem, keyExtractor, ListHeaderComponent, 
 // Same box as the host icon at size 14, so toolbar widths match the app.
 export const Icon = ({ name, size = 14, color }: any) => <span aria-hidden="true" data-icon={name} style={{ display: "inline-block", width: size, textAlign: "center", color }}>{({ Search: "⌕", Download: "↓", ChevronRight: "›", ChevronLeft: "‹", ChevronUp: "↑", ChevronDown: "↓", X: "×", RotateCcw: "↶" } as any)[name] ?? "•"}</span>;
 export const copyText = (value: string) => navigator.clipboard.writeText(value);
-export const useToast = () => ({ show() {}, error() {} });
+const toasts: string[] = [];
+Object.assign(globalThis, { __toasts: toasts });
+export const useToast = () => ({ show() {}, error(message: string) { toasts.push(message); } });
