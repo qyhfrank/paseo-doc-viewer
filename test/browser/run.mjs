@@ -581,6 +581,13 @@ try {
   await markReviewed.click();
   await expect(markReviewed).toHaveAttribute("aria-pressed", "true");
   expect(reviews).toHaveLength(1);
+  const sinceUnreview = await rpcCallCount();
+  await markReviewed.click();
+  await rpcAnswered(sinceUnreview, "viewer-state.review", { path: "statement.pdf", revision: null, expectedRevision: reviews[0].revision });
+  await expect(markReviewed).toHaveAttribute("aria-pressed", "false");
+  const sinceReview = await rpcCallCount();
+  await markReviewed.click();
+  await rpcAnswered(sinceReview, "viewer-state.review", { path: "statement.pdf", revision: reviews[0].revision });
   await showDocuments(page);
   // First-run tips sit at the top of Documents: Next steps through them, Skip hides them for good
   // (the server keeps that), and the Tips link under the list brings them back.

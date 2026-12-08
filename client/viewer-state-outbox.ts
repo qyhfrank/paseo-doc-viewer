@@ -344,8 +344,8 @@ export function viewerStateTransport(rpc: WriteRpcs, queryClient: QueryClient, s
           return () => mergeMarks(workspaceId, path, answer);
         }
         case "review": {
-          const { workspaceId, path, revision } = op;
-          const answer = await rpc.review({ workspaceId, path, revision });
+          const { workspaceId, path, revision, expectedRevision } = op;
+          const answer = await rpc.review({ workspaceId, path, revision, expectedRevision });
           return (latest) => {
             mergeMarks(workspaceId, path, { review: answer.review });
             void queryClient.invalidateQueries({ queryKey: ["docs.recent", workspaceId] });

@@ -49,8 +49,8 @@ export function useViewerMarks(workspaceId: string, path: string) {
       outbox.enqueue({ kind: "pin", workspaceId, path, index, pin });
       return true;
     },
-    setReview: (revision: string | null) => {
-      outbox.enqueue({ kind: "review", workspaceId, path, revision, at: Date.now() });
+    setReview: (revision: string | null, expectedRevision?: string) => {
+      outbox.enqueue({ kind: "review", workspaceId, path, revision, expectedRevision, at: Date.now() });
     },
   };
 }

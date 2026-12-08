@@ -275,7 +275,7 @@ function MarkReviewed({ marks, status, revision, labeled, theme, styles }: {
   const reviewed = status === "reviewed";
   return <ToolbarButton theme={theme} styles={styles} icon="Check" label={labeled ? "Mark reviewed" : undefined}
     accessibilityLabel="Mark reviewed" variant="toggle" selected={reviewed}
-    onPress={() => marks.setReview(reviewed ? null : revision)} />;
+    onPress={() => reviewed ? marks.setReview(null, revision) : marks.setReview(revision)} />;
 }
 
 function SiblingStepper({ position, theme, styles, onOpen }: {

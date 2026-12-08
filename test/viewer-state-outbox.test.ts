@@ -45,8 +45,8 @@ function setup() {
       return viewerStatePinRpc.output.parse(await setPin(store, root, path, index, pin));
     }),
     review: vi.fn(async (input) => {
-      const { path, revision } = viewerStateReviewRpc.input.parse(input);
-      return viewerStateReviewRpc.output.parse(await markReviewed(store, root, path, revision));
+      const { path, revision, expectedRevision } = viewerStateReviewRpc.input.parse(input);
+      return viewerStateReviewRpc.output.parse(await markReviewed(store, root, path, revision, expectedRevision));
     }),
     opened: vi.fn(async (input) => {
       const { path, revision } = viewerStateOpenedRpc.input.parse(input);
@@ -241,6 +241,28 @@ describe("viewer state outbox", () => {
     outbox.enqueue({ kind: "opened", ...doc, revision: revision() });
     await outbox.flush();
     expect((await store.read(await store.key(root, doc.path)))?.opened?.revision).toBe(revision());
+  });
+
+  it("preserves a newer review when an offline un-review is replayed after reload", async () => {
+    const { root, directory, store, revision, transport, query, writes, showError } = setup();
+    const expectedRevision = revision();
+    await markReviewed(store, root, doc.path, expectedRevision);
+    query.setQueryData(key, await readViewerState(store, root, doc.path));
+    const localStorage = webStorage();
+    const offline = createViewerStateOutbox("host", { localStorage });
+    offline.enqueue({ kind: "review", ...doc, revision: null, expectedRevision, at: 200 });
+
+    writeFileSync(join(root, doc.path), "amount\n3\n5\n");
+    const newer = await markReviewed(new ViewerStateStore(directory), root, doc.path, revision());
+    const outbox = createViewerStateOutbox("host", { localStorage });
+    outbox.connect(transport);
+    await outbox.flush();
+
+    await expect(writes.review.mock.results[0].value).resolves.toEqual(newer);
+    expect(query.getQueryData(key)).toMatchObject({ review: newer.review });
+    expect((await readViewerState(store, root, doc.path)).review).toEqual(newer.review);
+    expect(showError).not.toHaveBeenCalled();
+    expect(outbox.getSnapshot().size).toBe(0);
   });
 
   it("recovers the last Documents choice independently for each layout and writes each once", async () => {

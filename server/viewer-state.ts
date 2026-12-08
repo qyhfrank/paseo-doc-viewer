@@ -237,13 +237,15 @@ export async function readViewerState(store: ViewerStateStore, root: string, pat
   return { saved: saved?.position ? { position: saved.position, ...(updatedAt === undefined ? {} : { updatedAt }) } : null, pins: saved?.pins ?? [], review: saved?.review ?? null };
 }
 
-// Marks only the revision the user was shown; if the file has moved on, the earlier mark stays.
-export async function markReviewed(store: ViewerStateStore, root: string, path: string, revision: string | null) {
+export async function markReviewed(store: ViewerStateStore, root: string, path: string, revision: string | null, expectedRevision?: string) {
   const key = await store.key(root, path);
   let result!: { review: NonNullable<Entry["review"]> | null; revision: string };
   await store.update(key, async (existing) => {
     const current = revisionOf(await stat(await resolveInside(root, path)));
-    if (revision !== null && revision !== current) {
+    const stale = revision === null
+      ? expectedRevision !== undefined && expectedRevision !== existing?.review?.revision
+      : revision !== current;
+    if (stale) {
       result = { review: existing?.review ?? null, revision: current };
       return undefined;
     }

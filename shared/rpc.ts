@@ -407,7 +407,7 @@ export const viewerStatePinRpc = defineRpc({
 });
 export const viewerStateReviewRpc = defineRpc({
   name: "viewer-state.review",
-  input: z.object({ ...documentRef, revision: documentRevision.nullable() }),
+  input: z.object({ ...documentRef, revision: documentRevision.nullable(), expectedRevision: documentRevision.optional() }),
   output: z.object({ review: reviewMark.nullable(), revision: documentRevision }),
 });
 

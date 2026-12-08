@@ -103,9 +103,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(viewerStatePinRpc, async ({ workspaceId, path, index, pin }, { paseo }) =>
     setPin(viewerStateStore, await rootOf(paseo, workspaceId), path, index, pin),
   );
-  server.handle(viewerStateReviewRpc, async ({ workspaceId, path, revision }, { paseo }) => {
+  server.handle(viewerStateReviewRpc, async ({ workspaceId, path, revision, expectedRevision }, { paseo }) => {
     const root = await rootOf(paseo, workspaceId);
-    const answer = await markReviewed(viewerStateStore, root, path, revision);
+    const answer = await markReviewed(viewerStateStore, root, path, revision, expectedRevision);
     forgetScan(root);
     return answer;
   });
