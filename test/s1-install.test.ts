@@ -41,12 +41,12 @@ const isNode = (specifier: string) =>
   specifier.startsWith("node:") || builtinModules.includes(specifier.split("/")[0]);
 
 describe("S1: plugin installs on Paseo 0.16", () => {
-  it("S1: manifest and layout satisfy the Paseo 0.16.0 plugin contract", () => {
+  it("S1: manifest and layout satisfy the Paseo 0.20.1 plugin contract", () => {
     const manifest = JSON.parse(readFileSync(join(PLUGIN_ROOT, "paseo-plugin.json"), "utf8"));
     const pkg = JSON.parse(readFileSync(join(PLUGIN_ROOT, "package.json"), "utf8"));
 
     expect.soft(manifest.id).toBe("paseo-doc-viewer");
-    expect.soft(manifest.requirements?.paseo, "requirements.paseo").toBe(">=0.16.0");
+    expect.soft(manifest.requirements?.paseo, "requirements.paseo").toBe(">=0.20.1");
     expect.soft(manifest.build, "build installs runtime dependencies on git installs").toEqual([
       ["npm", "ci", "--omit=dev", "--ignore-scripts"],
     ]);

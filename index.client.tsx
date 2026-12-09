@@ -10,7 +10,7 @@ import { createDocumentsPanel } from "./client/documents-panel";
 import { addFilePanel } from "./client/file-panel";
 import { FilePanelReader } from "./client/file-panel-reader";
 import { addDocumentsHeaderButtons } from "./client/header-button";
-import { hostOf, openFileOf, setHostClient, storageOf } from "./client/host-client";
+import { openFileOf, setHostClient, type RuntimePluginClient } from "./client/host-client";
 import { DOCUMENT_SCREEN_ID, DOCUMENTS_PANEL_ID, openByPath, openMostRecent, SETTINGS_SCREEN_ID } from "./client/recent";
 import { REVIEW_SCREEN_ID, reviewScreen } from "./client/review-note";
 import { reviewDrafts } from "./client/review-draft";
@@ -22,19 +22,16 @@ import { TURN_DOCS_KIND, turnDocsSchema, turnDocsV1Schema } from "./shared/turn-
 
 export default function contribute(client: PluginClientContext) {
   setHostClient(client);
-  const host = hostOf(client);
-  const storage = storageOf(client);
-  const outbox = host && viewerStateOutbox(host.id);
-  const unbindOutbox = host && outbox && outbox.bind(storage, host);
-  if (outbox) {
-    connectViewerStateHost(outbox, {
-      position: (input) => client.rpc(viewerStateWriteRpc, input),
-      pin: (input) => client.rpc(viewerStatePinRpc, input),
-      review: (input) => client.rpc(viewerStateReviewRpc, input),
-      opened: (input) => client.rpc(viewerStateOpenedRpc, input),
-      view: (input) => client.rpc(documentsViewWriteRpc, input),
-    });
-  }
+  const { host, storage } = client as RuntimePluginClient;
+  const outbox = viewerStateOutbox(host.id);
+  const unbindOutbox = outbox.bind(storage, host);
+  connectViewerStateHost(outbox, {
+    position: (input) => client.rpc(viewerStateWriteRpc, input),
+    pin: (input) => client.rpc(viewerStatePinRpc, input),
+    review: (input) => client.rpc(viewerStateReviewRpc, input),
+    opened: (input) => client.rpc(viewerStateOpenedRpc, input),
+    view: (input) => client.rpc(documentsViewWriteRpc, input),
+  });
   const rpc = wakeOnRpcSuccess(client.rpc.bind(client));
   const reader = createPanelReader();
   const { openDocument, showDocuments, showBesideChat } = createDocumentRouting({
@@ -45,9 +42,9 @@ export default function contribute(client: PluginClientContext) {
     windowWidth: () => Dimensions.get("window").width,
   }, reader);
   const cleanups = [
-    startViewerStateOutbox(undefined, host?.id),
-    ...(unbindOutbox ? [unbindOutbox] : []),
-    ...(host && storage ? [reviewDrafts.bindStorage(host.id, storage)] : []),
+    startViewerStateOutbox(undefined, host.id),
+    unbindOutbox,
+    reviewDrafts.bindStorage(host.id, storage),
     client.addScreen({ id: DOCUMENT_SCREEN_ID, title: documentTitle, Component: createDocumentScreen(showBesideChat) }),
     client.addCommandCenterItem({
       id: "open-recent-document",

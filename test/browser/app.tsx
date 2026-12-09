@@ -5,16 +5,18 @@ import type { PluginFileEvent, PluginFilePanelContribution } from "@getpaseo/plu
 import { createDocumentsPanel } from "../../client/documents-panel";
 import { addFilePanel, FILE_PANEL_EXTENSIONS } from "../../client/file-panel";
 import { FilePanelReader } from "../../client/file-panel-reader";
-import { setHostClient, type PluginHostLike } from "../../client/host-client";
+import { setHostClient, type PluginStorageLike } from "../../client/host-client";
 import { createDocumentRouting } from "../../client/open-target";
 import { createPanelReader } from "../../client/panel-reader";
+import { reviewDrafts } from "../../client/review-draft";
 import { ReviewScreen } from "../../client/review-screen";
-import { startViewerStateOutbox } from "../../client/viewer-state-outbox";
+import { startViewerStateOutbox, viewerStateOutbox } from "../../client/viewer-state-outbox";
 import { createDocumentScreen } from "../../client/standalone-screen";
 import { createTurnDocsCard, legacyTurnDocsCard } from "../../client/turn-docs-card";
 import { viewerSettingsRpc } from "../../shared/settings";
 import { extensionOf } from "../../shared/kinds";
 import { callRpc, onOpenFile, openFile, recordCall } from "./plugin-shim";
+import { hostConnection } from "../fake-plugin-client";
 const query = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 const light = new URLSearchParams(location.search).has("light");
 const theme = { colors: light
@@ -33,21 +35,32 @@ const agents = [
 ];
 const sent: unknown[] = [];
 (window as any).__sentReviews = sent;
-type HostStatus = ReturnType<PluginHostLike["getStatus"]>;
-let hostStatus: HostStatus = "online";
-const hostListeners = new Set<(status: HostStatus) => void>();
-const reviewHost: PluginHostLike | undefined = new URLSearchParams(location.search).has("reviewHost") ? {
-  id: "test-host",
-  getStatus: () => hostStatus,
-  subscribeStatus(listener) {
-    hostListeners.add(listener);
-    return () => { hostListeners.delete(listener); };
+const { host, set: setHostStatus } = hostConnection("online",
+  new URLSearchParams(location.search).has("reviewHost") ? "test-native" : "test-web");
+// The harness supplies the host SDK. Session storage lets it survive page reloads without IndexedDB.
+const sdkKey = `test-sdk:${host.id}`;
+type Entry = NonNullable<Awaited<ReturnType<PluginStorageLike["get"]>>>;
+const readEntries = (): Record<string, Entry> => JSON.parse(sessionStorage.getItem(sdkKey) ?? "{}");
+const storage: PluginStorageLike = {
+  async get(key) { return readEntries()[key] ?? null; },
+  async transaction(_keys, apply) {
+    const entries = readEntries();
+    const tx = {
+      get: (key: string) => entries[key] ?? null,
+      set(key: string, value: Entry["value"]) { entries[key] = { value, revision: crypto.randomUUID() }; },
+      remove(key: string) { delete entries[key]; },
+    };
+    const answer = apply(tx);
+    const saved = JSON.stringify(entries);
+    if (sessionStorage.getItem(sdkKey) !== saved) sessionStorage.setItem(sdkKey, saved);
+    return answer;
   },
-} : undefined;
-(window as any).__setReviewHostStatus = (status: HostStatus) => {
-  hostStatus = status;
-  for (const listener of hostListeners) listener(status);
+  subscribe: () => () => {},
 };
+(window as any).__setReviewHostStatus = setHostStatus;
+(window as any).__readPluginStorage = async (key: string) => (await storage.get(key))?.value ?? null;
+const unbindOutbox = viewerStateOutbox(host.id).bind(storage, host);
+const unbindDrafts = reviewDrafts.bindStorage(host.id, storage);
 // Replaces the agent, so the next agent list poll sees a changed entry.
 (window as any).__setAgentStatus = (id: string, status: string) => {
   const index = agents.findIndex((each) => each.id === id);
@@ -120,7 +133,10 @@ const tab = { setModified: (modified: boolean) => fileCalls.push(`setModified(${
 let filePanel: PluginFilePanelContribution | null = null;
 addFilePanel({ addFilePanel: (contribution: PluginFilePanelContribution) => { filePanel = contribution; return () => {}; } } as any, FilePanelReader);
 function App() {
-  useEffect(() => startViewerStateOutbox(), []);
+  useEffect(() => {
+    const stop = startViewerStateOutbox(undefined, host.id);
+    return () => { stop(); unbindOutbox(); unbindDrafts(); };
+  }, []);
   const [path, setPath] = useState("statement.pdf");
   const [siblings, setSiblings] = useState<string | undefined>(undefined);
   const [turnDocs, setTurnDocs] = useState<unknown>(null);
@@ -150,7 +166,7 @@ function App() {
     setHostClient((hostOpenFile ? { openScreen, openFile: hostOpenFile } : { openScreen }) as any);
     return () => setHostClient(null);
   }, []);
-  const props = { host: (reviewHost ?? {}) as any, theme: theme as any, layout: { compact } as any, navigation: {
+  const props = { host: { id: host.id, label: "Test host" }, theme: theme as any, layout: { compact } as any, navigation: {
     openAgent: ({ agentId }: { agentId: string }) => { (window as any).__openedAgent = agentId; },
     ...(hostOpenFile ? { openFile: hostOpenFile } : {}),
   } as any };
@@ -167,8 +183,8 @@ function App() {
       : screen === "checkout-card"
       ? <div aria-label="Turn card frame" style={{ width: "100%" }}>{checkoutDocs ? <TurnCard {...props} agentId="docs" timestamp={new Date(0)} item={{ type: "plugin", kind: "turn-docs", version: 2, data: checkoutDocs } as any} /> : null}</div>
       : screen === "review"
-      ? <ReviewScreen {...props} reviewHost={reviewHost} params={{ workspaceId: "workspace" }} />
-      : browsing ? <Panel context="workspace" workspaceId="workspace" theme={theme as any} layout={{ compact } as any} navigation={props.navigation} {...({} as any)} />
+      ? <ReviewScreen {...props} reviewHost={host} params={{ workspaceId: "workspace" }} />
+      : browsing ? <Panel host={props.host} context="workspace" workspaceId="workspace" theme={theme as any} layout={{ compact } as any} navigation={props.navigation} {...({} as any)} />
       : opened ? <StandaloneDocumentScreen key={siblings ? "turn-card" : path} {...props} params={siblings ? { workspaceId: "workspace", path, siblings } : { workspaceId: "workspace", path }} /> : null}</main>
   </QueryClientProvider>;
 }

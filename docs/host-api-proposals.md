@@ -1,7 +1,7 @@
 # Paseo host API proposals
 
 Host changes the viewer needs. The first landed upstream as file panels and the
-second is in the qyhfrank Paseo fork; the others are still proposals. The viewer targets SDK 0.16.0 and requires Paseo 0.16.0 or later.
+second is in the qyhfrank Paseo fork; the others are still proposals. The viewer builds against SDK 0.16.0 and uses the plugin storage and host status APIs included in the qyhfrank Paseo fork v0.20.1.5.
 
 ## Open with Document Viewer (landed)
 

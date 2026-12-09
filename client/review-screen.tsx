@@ -22,17 +22,14 @@ const AGENT_LIST_LIMIT = 200;
 
 type Outcome = { tone: "done"; text: string; agentId: string } | { tone: "danger"; text: string };
 
-const noHostSubscription = () => () => {};
-const online = () => "online" as const;
-
-export function ReviewScreen({ host, reviewHost, theme, layout, params, navigation }: PluginScreenProps & { reviewHost?: PluginHostLike | null }) {
+export function ReviewScreen({ reviewHost, theme, layout, params, navigation }: PluginScreenProps & { reviewHost: PluginHostLike }) {
   const { ref, onLayout, bottomInset } = useBottomInset();
   const styles = useMemo(() => makeStyles(theme, layout.compact, bottomInset), [theme, layout.compact, bottomInset]);
   const workspaceId = params.workspaceId ?? "";
-  const scope = reviewScope(host?.id ?? reviewHost?.id, workspaceId);
+  const scope = reviewScope(reviewHost.id, workspaceId);
   const status = useMemo(() => ({
-    subscribe: reviewHost?.subscribeStatus.bind(reviewHost) ?? noHostSubscription,
-    read: reviewHost?.getStatus.bind(reviewHost) ?? online,
+    subscribe: reviewHost.subscribeStatus.bind(reviewHost),
+    read: reviewHost.getStatus.bind(reviewHost),
   }), [reviewHost]);
   const offline = useSyncExternalStore(status.subscribe, status.read, status.read) !== "online";
   const { draft, hydrated, persistError, missingImageCount, sendAttempt, restoredSend, imagesInMemory } = useReviewDraft(scope);

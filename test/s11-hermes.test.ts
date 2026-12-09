@@ -80,7 +80,13 @@ function record(kind) { return function (c) { registered[kind].push(c); return n
 var subscription = { subscribe: function (observer) { observer.snapshot({ entries: [{ id: "ws" }] }); return noop; }, release: function () { return Promise.resolve(); } };
 var paseo = { workspaces: { list: function () { return Promise.resolve({ entries: [], subscription: subscription }); } } };
 function addHeaderButton(c) { registered.header.push(c); return { update: noop, remove: noop }; }
-var cleanup = setup({ addScreen: record("screen"), addCommandCenterItem: record("cc"), addWorkspacePanel: record("panel"), addFilePanel: record("filePanel"), addSlashCommand: record("slash"), addTimelineRenderer: record("timeline"), addSettingsScreen: record("settings"), addHeaderButton: addHeaderButton, openScreen: function (input) { opened.push(input); }, openPanel: function (id, options) { opened.push({ panel: id, options: options }); }, paseo: paseo, rpc: function (contract) { return Promise.resolve(contract.name === "docs.any" ? { found: true } : { entries: [{ path: "a.pdf" }] }); } });
+var storage = {
+  get: function () { return Promise.resolve(null); },
+  transaction: function (keys, apply) { return Promise.resolve(apply({ get: function () { return null; }, set: noop, remove: noop })); },
+  subscribe: function () { return noop; }
+};
+var connection = { id: "hermes-client", getStatus: function () { return "online"; }, subscribeStatus: function () { return noop; } };
+var cleanup = setup({ storage: storage, host: connection, addScreen: record("screen"), addCommandCenterItem: record("cc"), addWorkspacePanel: record("panel"), addFilePanel: record("filePanel"), addSlashCommand: record("slash"), addTimelineRenderer: record("timeline"), addSettingsScreen: record("settings"), addHeaderButton: addHeaderButton, openScreen: function (input) { opened.push(input); }, openPanel: function (id, options) { opened.push({ panel: id, options: options }); }, paseo: paseo, rpc: function (contract) { return Promise.resolve(contract.name === "docs.any" ? { found: true } : { entries: [{ path: "a.pdf" }] }); } });
 var openOutbox = evaluate(${JSON.stringify(outboxBundle)})(hostRequire).viewerStateOutbox;
 var queue = openOutbox("hermes");
 queue.enqueue({ kind: "opened", workspaceId: "ws", path: "a.pdf", revision: "r1" });

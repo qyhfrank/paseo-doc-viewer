@@ -47,8 +47,8 @@ export function DocumentScreen({ host, theme, layout, params, absolutePath, open
   const styles = useMemo(() => makeStyles(theme, layout.compact, bottomInset, phone), [theme, layout.compact, bottomInset, phone]);
   const workspaceId = params.workspaceId ?? "";
   const source = absolutePath ?? params.path ?? "";
-  const documentKey = `${host?.id ?? "default"}\0${workspaceId}\0${source}`;
-  useViewerStateHost(host?.id);
+  const documentKey = `${host.id}\0${workspaceId}\0${source}`;
+  useViewerStateHost(host.id);
   const [unlock, setUnlock] = useState<{ documentKey: string; password: string; attempt: number } | null>(null);
   const unlocked = unlock?.documentKey === documentKey ? unlock : null;
   const password = unlocked?.password;
@@ -118,10 +118,10 @@ export function DocumentScreen({ host, theme, layout, params, absolutePath, open
     );
   } else {
     body = (
-      <ViewerStateHost.Provider value={host?.id}>
+      <ViewerStateHost.Provider value={host.id}>
         <DocumentBody key={documentKey} document={opened.data} saved={opened.isFetchedAfterMount ? opened.data.saved : undefined}
           workspaceId={workspaceId} path={path} password={password} compact={layout.compact}
-          reviewScope={reviewScope(host?.id, workspaceId)} stepper={stepper} besideChat={besideChat} theme={theme} styles={styles} />
+          reviewScope={reviewScope(host.id, workspaceId)} stepper={stepper} besideChat={besideChat} theme={theme} styles={styles} />
       </ViewerStateHost.Provider>
     );
   }

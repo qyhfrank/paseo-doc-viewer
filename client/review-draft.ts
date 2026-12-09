@@ -1,8 +1,8 @@
 import { useSyncExternalStore } from "react";
 import { errorText } from "../shared/errors";
 import type { PluginStorageLike } from "./host-client";
-import { openReviewPersistence, type PersistedReviewScope, type ReviewPersistence } from "./review-persistence";
-import { reviewSdkStorage, type ReviewWrite } from "./review-sdk-storage";
+import { openReviewImageStorage } from "./review-image-storage";
+import { reviewSdkStorage, type ReviewWrite, type StoredReview } from "./review-sdk-storage";
 import { REVIEW_IMAGE_MAX_BASE64_CHARS, REVIEW_IMAGE_MAX_EDGE_PX, REVIEW_MAX_IMAGES, REVIEW_MAX_NOTE_CHARS, REVIEW_MAX_NOTES } from "../shared/limits";
 
 export type ReviewUnit = "page" | "slide";
@@ -90,7 +90,6 @@ interface DraftView {
 
 interface ScopeState {
   view: DraftView;
-  readonly storage: ReviewPersistence | null;
   readonly hostId: string;
   readonly workspaceId: string;
   sdk?: ReturnType<typeof reviewSdkStorage>;
@@ -99,13 +98,8 @@ interface ScopeState {
   readonly writes: ReviewWrite[];
   composingChanges: Map<string, ComposingNote | null>;
   composing: Map<string, ComposingNote>;
-  readonly touchedPaths: Set<string>;
   readonly restoredPaths: Set<string>;
-  cleared: boolean;
   restoredNotes: number;
-  loading?: Promise<void>;
-  loadFailed?: boolean;
-  savedImageKeys: readonly string[];
   timer?: ReturnType<typeof setTimeout>;
   dirty: boolean;
   writing?: Promise<void>;
@@ -133,15 +127,13 @@ function withComposing(current: Iterable<readonly [string, ComposingNote]>, chan
   return new Map([...composing].slice(-MAX_COMPOSING));
 }
 
-export function createReviewDrafts(options: { persistence?: ReviewPersistence | null; now?: () => string } = {}) {
+export function createReviewDrafts() {
   const states = new Map<string, ScopeState>();
   const storages = new Map<string, { storage: PluginStorageLike }>();
   const listeners = new Set<() => void>();
-  const now = options.now ?? (() => new Date().toISOString());
-  let persistence = options.persistence;
-  let web: ReturnType<typeof openReviewPersistence> | undefined;
+  let web: ReturnType<typeof openReviewImageStorage> | undefined;
   function webPersistence() {
-    if (web === undefined) web = openReviewPersistence();
+    if (web === undefined) web = openReviewImageStorage();
     return web;
   }
   const publish = (state: ScopeState, patch: Partial<DraftView>) => {
@@ -246,134 +238,32 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
     void syncSdk(state);
   }
 
-  async function hydrate(scope: string, state: ScopeState, storage: ReviewPersistence) {
-    try {
-      const saved = await storage.load(scope);
-      if (saved) {
-        state.savedImageKeys = saved.scope.imageKeys;
-        if (!state.cleared) {
-          const { draft } = state.view;
-          const localIds = new Set(draft.notes.map((note) => note.id));
-          const restored = saved.scope.notes.filter((note) => !localIds.has(note.id));
-          state.restoredNotes = restored.length;
-          let sendAttempt: SendAttempt | undefined;
-          let draftImages = saved.images;
-          if (saved.scope.sendAttempt) {
-            const { imageKeys, ...fields } = saved.scope.sendAttempt;
-            const frozenKeys = new Set(imageKeys);
-            draftImages = Object.fromEntries(Object.entries(saved.images).filter(([key]) => !frozenKeys.has(key)));
-            sendAttempt = { ...fields, images: imageKeys.map((key) => saved.images[key]!) };
-          }
-          const composing = Object.entries(saved.scope.composing).filter(([path]) => !state.touchedPaths.has(path));
-          state.composing = new Map([...composing, ...state.composing].slice(-MAX_COMPOSING));
-          for (const [path] of composing) if (state.composing.has(path)) state.restoredPaths.add(path);
-          state.view = {
-            ...state.view,
-            draft: withNotes({ notes: draft.notes, images: { ...draftImages, ...draft.images } }, [...restored, ...draft.notes]),
-            missingImageCount: saved.missingImageCount,
-            sendAttempt,
-            restoredSend: Boolean(sendAttempt),
-          };
-        }
-      }
-    } catch (failure) {
-      // A failed read leaves the previous saved draft unknown. Keep it intact.
-      state.loadFailed = true;
-      state.view = { ...state.view, persistError: errorText(failure) || "could not load the saved draft" };
-    }
-    state.touchedPaths.clear();
-    publish(state, { hydrated: true });
-  }
-
   function stateFor(scope: string): ScopeState {
     let state = states.get(scope);
     if (state) return state;
     const separator = scope.indexOf("\0");
     const hostId = separator > 0 ? scope.slice(0, separator) : "";
     const sdk = storages.get(hostId)?.storage;
-    if (hostId && !sdk && persistence === undefined) {
-      const legacy = webPersistence();
-      persistence = legacy;
-      void legacy?.collectOrphans().catch((failure) => console.warn("Could not clean up review images", failure));
-    }
-    const storage = hostId && !sdk ? persistence ?? null : null;
     state = {
-      view: { draft: EMPTY, hydrated: !storage && !sdk, persistError: null, restoredSend: false, imagesInMemory: !storage },
-      storage, hostId, workspaceId: scope.slice(separator + 1),
-      composing: new Map(), touchedPaths: new Set(), restoredPaths: new Set(), cleared: false, restoredNotes: 0, savedImageKeys: [], dirty: false,
+      view: { draft: EMPTY, hydrated: !sdk, persistError: null, restoredSend: false, imagesInMemory: true },
+      hostId, workspaceId: scope.slice(separator + 1),
+      composing: new Map(), restoredPaths: new Set(), restoredNotes: 0, dirty: false,
       writes: [], composingChanges: new Map(),
     };
     states.set(scope, state);
     if (sdk) sdkFor(state, sdk);
-    else if (storage) state.loading = hydrate(scope, state, storage);
     return state;
   }
 
-  async function writeLegacy(scope: string, state: ScopeState, storage: ReviewPersistence) {
-    const { draft, sendAttempt } = state.view;
-    if (draft.notes.length === 0 && state.composing.size === 0 && !sendAttempt) {
-      await storage.deleteScope(scope);
-      state.savedImageKeys = [];
-      return;
-    }
-    const images = { ...draft.images };
-    let attempt: PersistedReviewScope["sendAttempt"];
-    if (sendAttempt) {
-      const { images: frozen, ...fields } = sendAttempt;
-      const imageKeys = frozen.map((image, index) => {
-        const key = `\0${fields.messageId}\0${index}`;
-        images[key] = image;
-        return key;
-      });
-      attempt = { ...fields, imageKeys };
-    }
-    const value: PersistedReviewScope = {
-      version: 1, hostId: state.hostId, workspaceId: state.workspaceId, notes: draft.notes,
-      imageKeys: Object.keys(images), composing: Object.fromEntries(state.composing), sendAttempt: attempt, updatedAt: now(),
-    };
-    const removed = state.savedImageKeys.filter((key) => !Object.hasOwn(images, key));
-    // A different tab can delete any of these images between saves.
-    if (storage.saveScopeAndImages && (value.imageKeys.length > 0 || removed.length > 0)) {
-      await storage.saveScopeAndImages(scope, value, { put: images, remove: removed });
-    } else {
-      for (const [key, image] of Object.entries(images)) await storage.putImage(scope, key, image);
-      await storage.saveScope(scope, value);
-      if (removed.length > 0) await storage.deleteImages(scope, removed);
-    }
-    state.savedImageKeys = value.imageKeys;
+  function save(state: ScopeState, write: ReviewWrite): Promise<void> {
+    if (!state.sdk) return Promise.resolve();
+    state.writes.push(write);
+    return syncSdk(state);
   }
 
-  function save(scope: string, state: ScopeState, write?: ReviewWrite): Promise<void> {
-    if (state.sdk) {
-      if (write) state.writes.push(write);
-      return syncSdk(state);
-    }
-    const { storage } = state;
-    if (!storage || state.loadFailed) return Promise.resolve();
-    clearTimeout(state.timer);
-    state.timer = undefined;
-    state.dirty = true;
-    return (state.writing ??= (async () => {
-      await state.loading;
-      try {
-        while (state.dirty && !state.loadFailed) {
-          state.dirty = false;
-          try {
-            await writeLegacy(scope, state, storage);
-            if (state.view.persistError) publish(state, { persistError: null });
-          } catch (failure) {
-            publish(state, { persistError: errorText(failure) || "could not save the draft" });
-          }
-        }
-      } finally {
-        state.writing = undefined;
-      }
-    })());
-  }
-
-  const setDraft = (scope: string, state: ScopeState, draft: ReviewDraft, write: ReviewWrite) => {
+  const setDraft = (state: ScopeState, draft: ReviewDraft, write: ReviewWrite) => {
     publish(state, { draft });
-    void save(scope, state, write);
+    void save(state, write);
   };
 
   function removeNotes(scope: string, ids: readonly string[], sent?: SendAttempt) {
@@ -385,7 +275,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
     const notes = draft.notes.filter(keep);
     const clearAttempt = sent && sendAttempt?.messageId === sent.messageId;
     publish(state, { draft: withNotes(draft, notes), ...(clearAttempt ? { sendAttempt: undefined, restoredSend: false } : {}) });
-    return save(scope, state, { apply(current) {
+    return save(state, { apply(current) {
       const notes = current.notes.filter(keep);
       const pages = new Set(notes.map(pageImageKey));
       const imageRefs = Object.fromEntries(Object.entries(current.imageRefs).filter(([page]) => pages.has(page)));
@@ -403,7 +293,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
       const images = webPersistence();
       void images?.collectOrphans({
         hostId,
-        read: (scope) => reviewSdkStorage(storage, images, hostId, scope.workspaceId).referencedImageKeys(scope),
+        read: (scope) => reviewSdkStorage(storage, images, hostId, scope.workspaceId).referencedImageKeys(),
       }).catch((failure) => console.warn("Could not clean up review images", failure));
       for (const state of states.values()) if (state.hostId === hostId) sdkFor(state, storage);
       const unsubscribe = storage.subscribe(({ origin, keys }) => {
@@ -426,10 +316,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
     },
     get: (scope: string) => stateFor(scope).view.draft,
     view: (scope: string) => stateFor(scope).view,
-    canPersist: (scope: string) => {
-      const state = stateFor(scope);
-      return Boolean(state.sdk || state.storage);
-    },
+    canPersist: (scope: string) => Boolean(stateFor(scope).sdk),
     hydrated: (scope: string) => stateFor(scope).view.hydrated,
     persistError: (scope: string) => stateFor(scope).view.persistError,
     takeRestoredNotes(scope: string) {
@@ -442,7 +329,6 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
     wasComposingRestored: (scope: string, path: string) => stateFor(scope).restoredPaths.has(path),
     setComposing(scope: string, path: string, note: ComposingNote | null) {
       const state = stateFor(scope);
-      if (!state.view.hydrated) state.touchedPaths.add(path);
       const value = note?.text.trim() ? { ...note, text: note.text.slice(0, REVIEW_MAX_NOTE_CHARS) } : null;
       if (!value) state.restoredPaths.delete(path);
       state.composing = withComposing(state.composing, [[path, value]]);
@@ -452,9 +338,6 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
         clearTimeout(state.timer);
         if (note === null) saveComposing(state);
         else state.timer = setTimeout(() => saveComposing(state), 300);
-      } else if (state.storage && !state.loadFailed) {
-        clearTimeout(state.timer);
-        state.timer = setTimeout(() => void save(scope, state), 300);
       }
     },
     subscribe(listener: () => void) {
@@ -467,7 +350,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
       const text = clean(input.text);
       if (!text || draft.notes.length >= REVIEW_MAX_NOTES) return null;
       const note = { ...input, id: `note-${randomHex(8)}`, text };
-      setDraft(scope, state, { ...draft, notes: [...draft.notes, note] }, { apply(current) {
+      setDraft(state, { ...draft, notes: [...draft.notes, note] }, { apply(current) {
         if (current.notes.some((item) => item.id === note.id)) return current;
         return { ...current, notes: [...current.notes, note] };
       } });
@@ -479,7 +362,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
       const text = clean(value);
       if (!text) return;
       const edit = (notes: readonly ReviewNote[]) => notes.map((note) => note.id === id ? { ...note, text } : note);
-      setDraft(scope, state, { ...draft, notes: edit(draft.notes) }, { apply: (current) => ({ ...current, notes: edit(current.notes) }) });
+      setDraft(state, { ...draft, notes: edit(draft.notes) }, { apply: (current) => ({ ...current, notes: edit(current.notes) }) });
     },
     removeNote(scope: string, id: string) {
       void removeNotes(scope, [id]);
@@ -495,9 +378,9 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
       const state = stateFor(scope);
       const previousId = state.view.sendAttempt?.messageId;
       publish(state, { sendAttempt, restoredSend: false });
-      if (!state.sdk) return save(scope, state);
+      if (!state.sdk) return Promise.resolve();
       const images: Record<string, PageImage> = {};
-      let attempt: PersistedReviewScope["sendAttempt"];
+      let attempt: StoredReview["sendAttempt"];
       if (sendAttempt) {
         const { images: frozen, ...fields } = sendAttempt;
         const imageKeys = state.sdk.hasImages ? frozen.map((image) => {
@@ -507,7 +390,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
         }) : [];
         attempt = { ...fields, imageKeys };
       }
-      return save(scope, state, { images, apply: (current) => current.sendAttempt?.messageId === previousId
+      return save(state, { images, apply: (current) => current.sendAttempt?.messageId === previousId
         ? { ...current, sendAttempt: attempt } : current });
     },
     async persistSendAttempt(scope: string, attempt: SendAttempt) {
@@ -523,7 +406,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
       if (!withinBounds(image) || !draft.notes.some((note) => reviewUnit(note) === "page" && pageImageKey(note) === key)) return false;
       if (!(key in draft.images) && Object.keys(draft.images).length >= REVIEW_MAX_IMAGES) return false;
       const id = state.sdk?.hasImages ? `image-${randomHex(12)}` : undefined;
-      setDraft(scope, state, { ...draft, images: { ...draft.images, [key]: image } }, {
+      setDraft(state, { ...draft, images: { ...draft.images, [key]: image } }, {
         images: id ? { [id]: image } : undefined,
         apply(current) {
           if (!id || !current.notes.some((note) => pageImageKey(note) === key)) return current;
@@ -537,14 +420,13 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
       const { draft } = state.view;
       if (!(key in draft.images)) return;
       const { [key]: _removed, ...images } = draft.images;
-      setDraft(scope, state, { ...draft, images }, { apply(current) {
+      setDraft(state, { ...draft, images }, { apply(current) {
         const { [key]: _removed, ...imageRefs } = current.imageRefs;
         return { ...current, imageRefs };
       } });
     },
     clear(scope: string) {
       const state = stateFor(scope);
-      state.cleared = true;
       state.composing.clear();
       state.composingChanges.clear();
       state.rebind?.composing.clear();
@@ -552,7 +434,7 @@ export function createReviewDrafts(options: { persistence?: ReviewPersistence | 
       state.timer = undefined;
       state.restoredPaths.clear();
       publish(state, { draft: EMPTY, sendAttempt: undefined, restoredSend: false, missingImageCount: undefined });
-      void save(scope, state, { apply: () => ({ notes: [], composing: {}, imageRefs: {} }) });
+      void save(state, { apply: () => ({ notes: [], composing: {}, imageRefs: {} }) });
     },
   };
 }

@@ -23,8 +23,8 @@ type Snapshot = ReadonlyMap<string, ViewerStateOperation>;
 type PendingEntry = { id: string; timestamp: number; op: ViewerStateOperation; readyAt: number };
 type Queue = Map<string, PendingEntry>;
 const storedOperation = operationSchema.and(z.object({
-  queueId: z.string().optional(),
-  queuedAt: z.number().nonnegative().optional(),
+  queueId: z.string(),
+  queuedAt: z.number().nonnegative(),
 }));
 const sdkQueue = z.array(storedOperation);
 const OUTBOX_KEY = "outbox/v1";
@@ -46,20 +46,11 @@ function keyOf(op: ViewerStateOperation): string {
   return operationKey(op.kind, op.workspaceId, op.path);
 }
 
-interface Storage {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem(key: string): void;
-}
 interface EventSource {
   addEventListener(event: string, listener: (event: Event) => void): void;
   removeEventListener(event: string, listener: (event: Event) => void): void;
 }
-type Environment = { localStorage?: Storage; window?: EventSource; document?: EventSource & { visibilityState: string } };
-
-function webStorage(environment: Environment): Storage | undefined {
-  try { return environment.localStorage; } catch { return undefined; }
-}
+type Environment = { window?: EventSource; document?: EventSource & { visibilityState: string } };
 
 function operationTimestamp(op: ViewerStateOperation): number | undefined {
   if (op.kind === "position") return op.updatedAt;
@@ -67,32 +58,10 @@ function operationTimestamp(op: ViewerStateOperation): number | undefined {
   return undefined;
 }
 
-function load(storage: Storage | undefined, key: string): Queue | null | undefined {
-  return decodeWebQueue(readWebQueue(storage, key));
-}
-
-function readWebQueue(storage: Storage | undefined, key: string): string | null | undefined {
-  try { return storage?.getItem(key); } catch { return undefined; }
-}
-
-function decodeWebQueue(text: string | null | undefined): Queue | null | undefined {
-  if (text === undefined) return undefined;
-  if (text === null) return new Map();
-  let values: unknown;
-  try { values = JSON.parse(text); } catch { return null; }
-  if (!Array.isArray(values)) return null;
-  return decodeQueue(values);
-}
-
-function decodeQueue(values: readonly unknown[]): Queue {
+function decodeQueue(value: unknown): Queue {
   const result: Queue = new Map();
-  for (const value of values) {
-    const parsed = storedOperation.safeParse(value);
-    if (!parsed.success) continue;
-    const { queueId, queuedAt, ...op } = parsed.data;
-    // Queues written before entry IDs used the operation itself as the entire record.
-    const id = queueId ?? `legacy:${JSON.stringify(op)}`;
-    result.set(keyOf(op), { id, timestamp: queuedAt ?? operationTimestamp(op) ?? 0, op, readyAt: 0 });
+  for (const { queueId, queuedAt, ...op } of sdkQueue.parse(value)) {
+    result.set(keyOf(op), { id: queueId, timestamp: queuedAt, op, readyAt: 0 });
   }
   return result;
 }
@@ -107,26 +76,21 @@ type Transport = {
   reject: (op: ViewerStateOperation, error: unknown) => void;
 };
 
-export function createViewerStateOutbox(hostId = "default", environment = globalThis as unknown as Environment) {
-  const storageKey = `paseo-doc-viewer:outbox:v1:${hostId}`;
-  const storage = webStorage(environment);
+export function createViewerStateOutbox() {
   const writerId = Math.random().toString(36).slice(2);
   let sequence = 0;
-  let persisted = load(storage, storageKey);
-  let pending: Queue = persisted ?? new Map();
-  let snapshot: Snapshot = new Map([...pending].map(([key, entry]) => [key, entry.op]));
+  let pending: Queue = new Map();
+  let snapshot: Snapshot = new Map();
   const listeners = new Set<() => void>();
-  const dropped = new Set<string>();
   let transport: Transport | undefined;
   let running: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let retryAt = 0;
   let retryDelay = 500;
-  let host: PluginHostLike | null = null;
-  let sdk: PluginStorageLike | null = null;
-  let sdkWork: { storage: PluginStorageLike; settled: Promise<boolean> } | undefined;
+  let binding: { storage: PluginStorageLike; host: PluginHostLike } | undefined;
+  let sdkWork: { binding: NonNullable<typeof binding>; settled: Promise<boolean> } | undefined;
   let refresh = false;
-  type Change = (next: Queue) => boolean;
+  type Change = { apply(next: Queue): boolean; afterSave?(next: Queue): void };
   const changes: Change[] = [];
 
   function publish(next: Queue) {
@@ -136,76 +100,44 @@ export function createViewerStateOutbox(hostId = "default", environment = global
     for (const listener of listeners) listener();
   }
 
-  function syncWeb(change?: Change) {
-    const stored = load(storage, storageKey);
-    const next = new Map(stored ?? pending);
-    if (stored) {
-      for (const [key, entry] of stored) {
-        const local = pending.get(key);
-        if (dropped.has(entry.id)) next.delete(key);
-        else if (local?.id === entry.id) next.set(key, local);
-      }
-      for (const [key, local] of pending) {
-        const remote = next.get(key);
-        // A previously persisted entry missing from disk has already been removed by a sibling.
-        if (remote ? local.timestamp > remote.timestamp : persisted?.get(key)?.id !== local.id) {
-          next.set(key, local);
-        }
-      }
-      persisted = stored;
-    }
-    if (change?.(next) && storage && stored !== undefined) {
-      try {
-        if (next.size) {
-          storage.setItem(storageKey, JSON.stringify(encodeQueue(next)));
-        } else storage.removeItem(storageKey);
-        persisted = next;
-        dropped.clear();
-      } catch {
-        // Keep unpersisted edits and removals in memory until storage can be written again.
-      }
-    }
-    publish(next);
-  }
-
-  function syncSdk(sdkStorage: PluginStorageLike, change?: Change) {
+  function sync(change?: Change) {
     if (change) {
       changes.push(change);
-      const next = new Map(pending);
-      if (change(next)) publish(next);
+      if (!change.afterSave) {
+        const next = new Map(pending);
+        if (change.apply(next)) publish(next);
+      }
     }
+    const current = binding;
+    if (!current) return;
+    const { storage } = current;
     refresh = true;
-    if (sdkWork?.storage === sdkStorage) return sdkWork.settled;
+    if (sdkWork?.binding === current) return sdkWork.settled;
     const settled = (sdkWork?.settled ?? Promise.resolve()).then(async () => {
       try {
-        while (sdk === sdkStorage && refresh) {
+        while (binding === current && refresh) {
           refresh = false;
           const batch = changes.slice();
-          const { next, migrated } = await sdkStorage.transaction([OUTBOX_KEY], (tx) => {
+          const next = await storage.transaction([OUTBOX_KEY], (tx) => {
             const entry = tx.get(OUTBOX_KEY);
-            const legacy = entry ? undefined : readWebQueue(storage, storageKey);
-            const imported = decodeWebQueue(legacy);
-            // An empty array marks migration even after the last operation settles.
-            const next = entry ? decodeQueue(sdkQueue.parse(entry.value)) : imported ?? new Map<string, PendingEntry>();
+            const next = entry ? decodeQueue(entry.value) : new Map<string, PendingEntry>();
             for (const [key, item] of next) {
               const local = pending.get(key);
               if (local?.id === item.id) next.set(key, local);
             }
-            let dirty = !entry;
-            for (const apply of batch) if (apply(next)) dirty = true;
+            let dirty = false;
+            for (const { apply } of batch) if (apply(next)) dirty = true;
             if (dirty) tx.set(OUTBOX_KEY, JSON.parse(JSON.stringify(encodeQueue(next))));
-            return { next, migrated: imported ? legacy : undefined };
+            return next;
           });
           changes.splice(0, batch.length);
-          if (storage && typeof migrated === "string" && readWebQueue(storage, storageKey) === migrated) {
-            try { storage.removeItem(storageKey); }
-            catch (error) { console.warn("Could not remove the migrated viewer state outbox", error); }
-          }
-          if (sdk !== sdkStorage) return false;
-          for (const apply of changes) apply(next);
+          if (binding !== current) return false;
+          for (const change of changes) if (!change.afterSave) change.apply(next);
+          // Update the confirmed cache before readers stop seeing the pending operation.
+          for (const change of batch) change.afterSave?.(next);
           publish(next);
         }
-        return sdk === sdkStorage;
+        return binding === current;
       } catch (error) {
         console.warn("Could not persist viewer state outbox", error);
         return false;
@@ -213,12 +145,11 @@ export function createViewerStateOutbox(hostId = "default", environment = global
         if (sdkWork?.settled === settled) sdkWork = undefined;
       }
     });
-    sdkWork = { storage: sdkStorage, settled };
+    sdkWork = { binding: current, settled };
     return settled;
   }
 
-  const sync = (change?: Change) => sdk ? syncSdk(sdk, change) : syncWeb(change);
-  const connected = () => transport && (!host || host.getStatus() === "online") ? transport : undefined;
+  const connected = () => binding?.host.getStatus() === "online" ? transport : undefined;
 
   function stopTimer() {
     if (timer !== undefined) clearTimeout(timer);
@@ -236,8 +167,7 @@ export function createViewerStateOutbox(hostId = "default", environment = global
   }
 
   async function drain() {
-    if (!sdk) syncWeb();
-    else if (!await syncSdk(sdk)) {
+    if (!await sync()) {
       deferRetry();
       return;
     }
@@ -264,15 +194,17 @@ export function createViewerStateOutbox(hostId = "default", environment = global
       if (transport !== connection) continue;
       retryDelay = 500;
       let latest = false;
-      const settle = (next: Queue) => {
-        latest = next.get(key)?.id === id;
-        if (!sdk && storage) dropped.add(id);
-        if (latest) next.delete(key);
-        return !sdk || latest;
-      };
-      const saved = sdk ? await syncSdk(sdk, settle) : syncWeb(settle);
-      reconcile?.(latest);
-      if (saved === false) {
+      const saved = await sync({
+        apply(next) {
+          latest = next.get(key)?.id === id;
+          if (latest) next.delete(key);
+          return latest;
+        },
+        afterSave(next) {
+          reconcile?.(latest && !next.has(key));
+        },
+      });
+      if (!saved) {
         deferRetry();
         return;
       }
@@ -296,36 +228,23 @@ export function createViewerStateOutbox(hostId = "default", environment = global
 
   function wake() {
     retryAt = 0;
-    if (sdk) void syncSdk(sdk).then(schedule);
-    else {
-      syncWeb();
-      schedule();
-    }
+    void sync()?.then(schedule);
   }
 
-  if (storage) environment.window?.addEventListener?.("storage", (event) => {
-    if (sdk) return;
-    const { key, storageArea } = event as Event & { key: string | null; storageArea: Storage | null };
-    if (storageArea !== storage || (key !== storageKey && key !== null)) return;
-    sync();
-    schedule();
-  });
-
   return {
-    bind(nextStorage: PluginStorageLike | null, nextHost: PluginHostLike | null) {
-      sdk = nextStorage;
-      host = nextHost;
-      const unsubscribe = sdk?.subscribe(({ keys, origin }) => {
+    bind(storage: PluginStorageLike, host: PluginHostLike) {
+      const current = { storage, host };
+      binding = current;
+      const unsubscribe = storage.subscribe(({ keys, origin }) => {
         if (origin === "external" && keys.includes(OUTBOX_KEY)) wake();
       });
-      const unsubscribeStatus = host?.subscribeStatus(wake);
+      const unsubscribeStatus = host.subscribeStatus(wake);
       wake();
       return () => {
-        unsubscribe?.();
-        unsubscribeStatus?.();
-        if (sdk === nextStorage && host === nextHost) {
-          sdk = null;
-          host = null;
+        unsubscribe();
+        unsubscribeStatus();
+        if (binding === current) {
+          binding = undefined;
           stopTimer();
         }
       };
@@ -340,15 +259,17 @@ export function createViewerStateOutbox(hostId = "default", environment = global
       const now = Date.now();
       const timestamp = operationTimestamp(op) ?? now;
       const id = `${writerId}:${++sequence}`;
-      sync((next) => {
-        const previous = next.get(key);
-        if (previous && previous.timestamp > timestamp) return false;
-        const merged = op.kind === "position" && op.position && previous?.op.kind === "position"
-          ? { ...op, position: mergeZooms(previous.op.position ?? undefined, op.position) }
-          : op;
-        if (!sdk && storage && previous) dropped.add(previous.id);
-        next.set(key, { id, timestamp, op: merged, readyAt: pending.get(key)?.id === id ? pending.get(key)!.readyAt : now + delay });
-        return true;
+      sync({
+        apply(next) {
+          const previous = next.get(key);
+          if (previous && previous.timestamp > timestamp) return false;
+          const merged = op.kind === "position" && op.position && previous?.op.kind === "position"
+            ? { ...op, position: mergeZooms(previous.op.position ?? undefined, op.position) }
+            : op;
+          const local = pending.get(key);
+          next.set(key, { id, timestamp, op: merged, readyAt: local?.id === id ? local.readyAt : now + delay });
+          return true;
+        },
       });
       schedule();
     },
@@ -384,7 +305,7 @@ const connections = new Map<Outbox, Connection>();
 export function viewerStateOutbox(hostId = "default"): Outbox {
   let outbox = outboxes.get(hostId);
   if (!outbox) {
-    outbox = createViewerStateOutbox(hostId);
+    outbox = createViewerStateOutbox();
     outboxes.set(hostId, outbox);
   }
   return outbox;

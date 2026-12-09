@@ -2,8 +2,9 @@ import { IDBFactory } from "fake-indexeddb";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { createReviewDrafts, pageImageKey, reviewScope } from "../client/review-draft";
 import { formatReview } from "../client/review-message";
-import { openReviewPersistence } from "../client/review-persistence";
 import { defaultRecipient, recipientStatusLabel, reviewRecipients, selectedRecipientId, sendReview, submitReview, type RecipientAgent, type ReviewAgents } from "../client/review-send";
+
+import { storageNamespace } from "./fake-plugin-client";
 
 const agent = (id: string, overrides: Partial<RecipientAgent> = {}): RecipientAgent => ({
   id,
@@ -124,7 +125,7 @@ describe("submit review", () => {
   const key = pageImageKey(note);
 
   it("keeps a note and its image added after the preview was formatted", async () => {
-    const drafts = createReviewDrafts({ persistence: null });
+    const drafts = createReviewDrafts();
     const scope = reviewScope("host", "ws");
     const included = drafts.addNote(scope, note)!;
     drafts.attachImage(scope, key, image);
@@ -155,16 +156,22 @@ describe("submit review", () => {
     vi.stubGlobal("indexedDB", new IDBFactory());
     onTestFinished(() => { vi.unstubAllGlobals(); });
     const scope = reviewScope("host", "ws");
-    const storage = openReviewPersistence()!;
-    const first = createReviewDrafts({ persistence: storage });
+    const namespace = storageNamespace();
+    const storage = namespace.open();
+    const attemptKey = "review/v1/send/ws";
+    const newDrafts = () => {
+      const drafts = createReviewDrafts();
+      drafts.bindStorage("host", namespace.open());
+      return drafts;
+    };
+    const first = newDrafts();
     await vi.waitFor(() => expect(first.hydrated(scope)).toBe(true));
     const added = first.addNote(scope, note)!;
     first.attachImage(scope, key, image);
 
     const deliveries = new Map<string, unknown>();
     const { agents, refresh, send } = fakeAgents(agent("a"), async (text, options) => {
-      const stored = await storage.load(scope);
-      expect(stored?.scope.sendAttempt?.messageId).toBe(options.messageId);
+      expect((await storage.get(attemptKey))?.value).toMatchObject({ messageId: options.messageId });
       const payload = { text, options };
       if (deliveries.has(options.messageId)) {
         expect(payload).toEqual(deliveries.get(options.messageId));
@@ -180,7 +187,7 @@ describe("submit review", () => {
     expect(send).toHaveBeenCalledWith(original.text, {
       messageId: attempt.messageId, activeTurnBehavior: "steer", images: [{ data: image.data, mimeType: image.mimeType }],
     });
-    const retrying = when === "after a reload" ? createReviewDrafts({ persistence: openReviewPersistence() }) : first;
+    const retrying = when === "after a reload" ? newDrafts() : first;
     await vi.waitFor(() => expect(retrying.hydrated(scope)).toBe(true));
     const restored = retrying.view(scope).restoredSend;
     expect(restored).toBe(when === "after a reload");
@@ -188,7 +195,7 @@ describe("submit review", () => {
     refresh.mockResolvedValueOnce(status === "busy" ? { agent: agent("a", { status: "running" }), project: null } : null);
     expect((await submitReview(retrying, scope, agents, "a", original)).status).toBe(status);
     expect(retrying.view(scope)).toMatchObject({ sendAttempt: attempt, restoredSend: restored });
-    expect((await storage.load(scope))?.scope.sendAttempt?.messageId).toBe(attempt.messageId);
+    expect((await storage.get(attemptKey))?.value).toMatchObject({ messageId: attempt.messageId });
     expect(send).toHaveBeenCalledTimes(1);
 
     retrying.editNote(scope, added.id, "Edited after the first send");
@@ -201,11 +208,11 @@ describe("submit review", () => {
     expect(deliveries.size).toBe(1);
     expect(retrying.view(scope).sendAttempt).toBeUndefined();
     expect(retrying.get(scope).notes).toEqual([{ ...added, text: "Edited after the first send" }]);
-    expect((await storage.load(scope))?.scope.sendAttempt).toBeUndefined();
+    expect(await storage.get(attemptKey)).toBeNull();
   });
 
   it.each(["busy", "missing"] as const)("clears a fresh attempt when the recipient is %s", async (status) => {
-    const drafts = createReviewDrafts({ persistence: null });
+    const drafts = createReviewDrafts();
     const scope = reviewScope("host", "ws");
     const added = drafts.addNote(scope, note)!;
     const { agents, send } = fakeAgents(status === "busy" ? agent("a", { status: "running" }) : null);
@@ -216,7 +223,7 @@ describe("submit review", () => {
   });
 
   it("creates a fresh payload after Keep draft clears the uncertain attempt", async () => {
-    const drafts = createReviewDrafts({ persistence: null });
+    const drafts = createReviewDrafts();
     const scope = reviewScope("host", "ws");
     const added = drafts.addNote(scope, note)!;
     const { agents } = fakeAgents(agent("a"), async () => { throw new Error("Lost ACK"); });

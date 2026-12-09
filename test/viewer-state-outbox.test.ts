@@ -12,19 +12,17 @@ import { ERROR_MESSAGES } from "../shared/errors";
 import { PINS_MAX_PER_FILE } from "../shared/limits";
 import { documentsViewWriteRpc, viewerStateOpenedRpc, viewerStatePinRpc, viewerStateReviewRpc, viewerStateWriteRpc } from "../shared/rpc";
 import type { PagePin } from "../shared/viewer-state";
+import { hostConnection, storageNamespace } from "./fake-plugin-client";
 import { workspace } from "./helpers";
 
 const doc = { workspaceId: "w", path: "report.csv" };
 const position = (index: number) => ({ type: "page" as const, index, zoom: 1, text: false });
 const key = viewerMarksQueryKey(doc.workspaceId, doc.path);
 
-function webStorage() {
-  const values = new Map<string, string>();
-  return {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => { values.set(key, value); },
-    removeItem: (key: string) => { values.delete(key); },
-  };
+function boundOutbox(namespace = storageNamespace()) {
+  const outbox = createViewerStateOutbox();
+  outbox.bind(namespace.open(), hostConnection().host);
+  return outbox;
 }
 
 function setup() {
@@ -63,115 +61,34 @@ function setup() {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe("viewer state outbox", () => {
-  it("keeps edits from two offline windows after reload, even before either gets a storage event", () => {
-    const localStorage = webStorage();
-    const first = createViewerStateOutbox("shared", { localStorage });
-    const second = createViewerStateOutbox("shared", { localStorage });
-    const wide = { kind: "documents-view", layout: "wide", view: "details" } as const;
-    const compact = { kind: "documents-view", layout: "compact", view: "previews" } as const;
-    first.enqueue(wide);
-    second.enqueue(compact);
-    const reloaded = createViewerStateOutbox("shared", { localStorage });
-    expect([...reloaded.getSnapshot().values()]).toEqual([wide, compact]);
-  });
-
-  it("pulls sibling edits and settlements into memory without restoring a settled edit", async () => {
-    const localStorage = webStorage();
-    const window = new EventTarget();
-    const storageKey = "paseo-doc-viewer:outbox:v1:shared";
-    const notify = (key = storageKey) => window.dispatchEvent(Object.assign(new Event("storage"), { key, storageArea: localStorage }));
-    const first = createViewerStateOutbox("shared", { localStorage, window });
-    const second = createViewerStateOutbox("shared", { localStorage });
-    const wide = { kind: "documents-view", layout: "wide", view: "details" } as const;
-    const compact = { kind: "documents-view", layout: "compact", view: "previews" } as const;
-    const changed = vi.fn();
-    first.subscribe(changed);
-    second.enqueue(wide);
-    notify("unrelated-key");
-    expect(changed).not.toHaveBeenCalled();
-    notify();
-    expect([...first.getSnapshot().values()]).toEqual([wide]);
-    const received = first.getSnapshot();
-    notify();
-    expect(first.getSnapshot()).toBe(received);
-    expect(changed).toHaveBeenCalledTimes(1);
-
-    const send = vi.fn().mockResolvedValue(undefined);
-    second.connect({ send, reject: vi.fn() });
-    await second.flush();
-    expect(send).toHaveBeenCalledExactlyOnceWith(wide);
-    expect(localStorage.getItem(storageKey)).toBeNull();
-    first.enqueue(compact);
-    notify();
-    expect([...first.getSnapshot().values()]).toEqual([compact]);
-    expect([...createViewerStateOutbox("shared", { localStorage }).getSnapshot().values()]).toEqual([compact]);
-  });
-
-  it("keeps the newer sibling mutation for a shared coalescing key", () => {
+  it("keeps the newer sibling mutation for a shared coalescing key", async () => {
     vi.useFakeTimers();
-    const localStorage = webStorage();
-    const first = createViewerStateOutbox("shared", { localStorage });
-    const second = createViewerStateOutbox("shared", { localStorage });
+    const namespace = storageNamespace();
+    const first = boundOutbox(namespace);
+    const second = boundOutbox(namespace);
     const newer = { kind: "documents-view", layout: "wide", view: "details" } as const;
     const older = { kind: "documents-view", layout: "wide", view: "list" } as const;
     vi.setSystemTime(200);
     first.enqueue(newer);
     vi.setSystemTime(100);
     second.enqueue(older);
+    await second.flush();
     expect([...second.getSnapshot().values()]).toEqual([newer]);
-    expect([...createViewerStateOutbox("shared", { localStorage }).getSnapshot().values()]).toEqual([newer]);
-  });
-
-  it("remembers a locally settled ID when storage temporarily refuses its removal", async () => {
-    const localStorage = webStorage();
-    const window = new EventTarget();
-    const storageKey = "paseo-doc-viewer:outbox:v1:shared";
-    const first = createViewerStateOutbox("shared", { localStorage, window });
-    const second = createViewerStateOutbox("shared", { localStorage });
-    const wide = { kind: "documents-view", layout: "wide", view: "details" } as const;
-    const compact = { kind: "documents-view", layout: "compact", view: "previews" } as const;
-    first.enqueue(wide);
-    vi.spyOn(localStorage, "removeItem").mockImplementationOnce(() => { throw new Error("Storage blocked"); });
-    const send = vi.fn().mockResolvedValue(undefined);
-    const disconnect = first.connect({ send, reject: vi.fn() });
-    await first.flush();
-    disconnect();
-    expect(send).toHaveBeenCalledExactlyOnceWith(wide);
-    expect(localStorage.getItem(storageKey)).not.toBeNull();
-
-    second.enqueue(compact);
-    window.dispatchEvent(Object.assign(new Event("storage"), { key: storageKey, storageArea: localStorage }));
-    expect([...first.getSnapshot().values()]).toEqual([compact]);
-    const replacement = { ...wide, view: "tree" } as const;
-    first.enqueue(replacement);
-    expect([...createViewerStateOutbox("shared", { localStorage }).getSnapshot().values()]).toEqual([compact, replacement]);
-  });
-
-  it("replays preexisting queues without entry metadata", async () => {
-    const localStorage = webStorage();
-    const storageKey = "paseo-doc-viewer:outbox:v1:shared";
-    const legacy = { kind: "opened", ...doc, revision: "r1" } as const;
-    localStorage.setItem(storageKey, JSON.stringify([legacy]));
-    const outbox = createViewerStateOutbox("shared", { localStorage });
-    const send = vi.fn().mockResolvedValue(undefined);
-    outbox.connect({ send, reject: vi.fn() });
-    await outbox.flush();
-    expect(send).toHaveBeenCalledExactlyOnceWith(legacy);
-    expect(localStorage.getItem(storageKey)).toBeNull();
+    expect((await namespace.open().get("outbox/v1"))?.value).toMatchObject([newer]);
   });
 
   it("recovers a coalesced position before its debounce expires and rejects an older offline write", async () => {
     const { root, store, directory, transport, writes } = setup();
-    const localStorage = webStorage();
-    const first = createViewerStateOutbox("host-a", { localStorage });
+    const namespace = storageNamespace();
+    const first = boundOutbox(namespace);
     first.enqueue({ kind: "position", ...doc, position: { ...position(1), zooms: { wide: 1.5 } }, updatedAt: 80 }, 1000);
     first.enqueue({ kind: "position", ...doc, position: { ...position(2), zooms: { compact: 2 } }, updatedAt: 90 }, 1000);
     first.enqueue({ kind: "position", ...doc, position: position(0), updatedAt: 70 }, 1000);
-    const reloaded = createViewerStateOutbox("host-a", { localStorage });
-    expect(createViewerStateOutbox("host-b", { localStorage }).getSnapshot().size).toBe(0);
-    expect(pendingPosition(reloaded.getSnapshot(), doc.workspaceId, doc.path)).toMatchObject({
+    const reloaded = boundOutbox(namespace);
+    expect(boundOutbox().getSnapshot().size).toBe(0);
+    await vi.waitFor(() => expect(pendingPosition(reloaded.getSnapshot(), doc.workspaceId, doc.path)).toMatchObject({
       position: { index: 2, zooms: { wide: 1.5, compact: 2 } }, updatedAt: 90,
-    });
+    }));
     const otherDevice = new ViewerStateStore(directory);
     await otherDevice.write(await otherDevice.key(root, doc.path), position(9), 100);
     reloaded.connect(transport);
@@ -180,7 +97,7 @@ describe("viewer state outbox", () => {
     await expect(writes.position.mock.results[0].value).resolves.toEqual({ saved: false });
     expect((await readViewerState(store, root, doc.path)).saved).toEqual({ position: position(9), updatedAt: 100 });
     expect(reloaded.getSnapshot().size).toBe(0);
-    expect(localStorage.getItem("paseo-doc-viewer:outbox:v1:host-a")).toBeNull();
+    expect((await namespace.open().get("outbox/v1"))?.value).toEqual([]);
   });
 
   it("publishes one stable snapshot to both pin consumers and replays removals before additions at the limit", async () => {
@@ -189,7 +106,7 @@ describe("viewer state outbox", () => {
     const documentKey = await store.key(root, doc.path);
     await store.update(documentKey, () => ({ pins: base }));
     query.setQueryData(key, await readViewerState(store, root, doc.path));
-    const outbox = createViewerStateOutbox("native", {});
+    const outbox = boundOutbox();
     const projections = [vi.fn<(snapshot: unknown) => void>(), vi.fn<(snapshot: unknown) => void>()];
     for (const changed of projections) outbox.subscribe(() => changed(outbox.getSnapshot()));
     outbox.enqueue({ kind: "pin", ...doc, index: 1, pin: null });
@@ -215,7 +132,7 @@ describe("viewer state outbox", () => {
   it("keeps the earlier review when the offline reviewed revision changes on disk", async () => {
     const { root, store, revision, transport, query, writes, showError } = setup();
     const prior = await markReviewed(store, root, doc.path, revision());
-    const outbox = createViewerStateOutbox("native", {});
+    const outbox = boundOutbox();
     writeFileSync(join(root, doc.path), "amount\n3\n5\n");
     const offlineRevision = revision();
     outbox.enqueue({ kind: "review", ...doc, revision: offlineRevision, at: 200 });
@@ -248,13 +165,13 @@ describe("viewer state outbox", () => {
     const expectedRevision = revision();
     await markReviewed(store, root, doc.path, expectedRevision);
     query.setQueryData(key, await readViewerState(store, root, doc.path));
-    const localStorage = webStorage();
-    const offline = createViewerStateOutbox("host", { localStorage });
+    const namespace = storageNamespace();
+    const offline = boundOutbox(namespace);
     offline.enqueue({ kind: "review", ...doc, revision: null, expectedRevision, at: 200 });
 
     writeFileSync(join(root, doc.path), "amount\n3\n5\n");
     const newer = await markReviewed(new ViewerStateStore(directory), root, doc.path, revision());
-    const outbox = createViewerStateOutbox("host", { localStorage });
+    const outbox = boundOutbox(namespace);
     outbox.connect(transport);
     await outbox.flush();
 
@@ -267,13 +184,13 @@ describe("viewer state outbox", () => {
 
   it("recovers the last Documents choice independently for each layout and writes each once", async () => {
     const { views, query, transport, writes } = setup();
-    const localStorage = webStorage();
-    const offline = createViewerStateOutbox("host", { localStorage });
+    const namespace = storageNamespace();
+    const offline = boundOutbox(namespace);
     offline.enqueue({ kind: "documents-view", layout: "wide", view: "details" });
     offline.enqueue({ kind: "documents-view", layout: "compact", view: "previews" });
     offline.enqueue({ kind: "documents-view", layout: "wide", view: "tree" });
-    const outbox = createViewerStateOutbox("host", { localStorage });
-    expect(outbox.getSnapshot().get(operationKey("documents-view", "wide"))).toMatchObject({ view: "tree" });
+    const outbox = boundOutbox(namespace);
+    await vi.waitFor(() => expect(outbox.getSnapshot().get(operationKey("documents-view", "wide"))).toMatchObject({ view: "tree" }));
     outbox.connect(transport);
     await outbox.flush();
     expect(writes.view.mock.calls).toEqual([[{ layout: "wide", view: "tree" }], [{ layout: "compact", view: "previews" }]]);
@@ -281,10 +198,38 @@ describe("viewer state outbox", () => {
     expect(query.getQueryData(VIEW_QUERY_KEY)).toEqual(await views.read());
   });
 
+  it("updates the confirmed Documents view before clearing the final pending choice", async () => {
+    const { query, transport, writes } = setup();
+    const outbox = boundOutbox();
+    const intermediate = { views: { wide: "list" as const } };
+    const final = { views: { wide: "previews" as const } };
+    let confirmFirst!: () => void;
+    let confirmSecond!: () => void;
+    writes.view
+      .mockImplementationOnce(() => new Promise((resolve) => { confirmFirst = () => resolve(intermediate); }))
+      .mockImplementationOnce(() => new Promise((resolve) => { confirmSecond = () => resolve(final); }));
+    query.setQueryData(VIEW_QUERY_KEY, intermediate);
+    outbox.connect(transport);
+    outbox.enqueue({ kind: "documents-view", layout: "wide", view: "list" });
+    await vi.waitFor(() => expect(writes.view).toHaveBeenCalledTimes(1));
+    outbox.enqueue({ kind: "documents-view", layout: "wide", view: "previews" });
+    query.setQueryData(VIEW_QUERY_KEY, final);
+    confirmFirst();
+    await vi.waitFor(() => expect(writes.view).toHaveBeenCalledTimes(2));
+
+    const visibleOnSettlement = vi.fn();
+    outbox.subscribe(() => {
+      if (outbox.getSnapshot().size === 0) visibleOnSettlement(query.getQueryData(VIEW_QUERY_KEY));
+    });
+    confirmSecond();
+    await outbox.flush();
+    expect(visibleOnSettlement).toHaveBeenCalledExactlyOnceWith(final);
+  });
+
   it("rolls a permanently rejected Documents choice back to the last confirmed view", async () => {
     const { query, transport, writes } = setup();
     query.setQueryData(VIEW_QUERY_KEY, { views: { wide: "tree", compact: "details" }, confirmed: { wide: "list" } });
-    const outbox = createViewerStateOutbox("native", {});
+    const outbox = boundOutbox();
     writes.view.mockRejectedValueOnce(new Error(ERROR_MESSAGES.invalidPath()));
     outbox.enqueue({ kind: "documents-view", layout: "wide", view: "tree" });
     outbox.connect(transport);
@@ -297,7 +242,7 @@ describe("viewer state outbox", () => {
     const { query, writes, showError, views } = setup();
     const stop = startViewerStateOutbox({});
     try {
-      const outbox = createViewerStateOutbox("native", {});
+      const outbox = boundOutbox();
       writes.view.mockRejectedValueOnce(new Error("connection closed"));
       connectViewerStateHost(outbox, writes, query, showError);
       outbox.enqueue({ kind: "documents-view", layout: "wide", view: "details" });
@@ -315,7 +260,7 @@ describe("viewer state outbox", () => {
   });
 
   it("keeps a replacement queued while the older request is in flight", async () => {
-    const outbox = createViewerStateOutbox("native", {});
+    const outbox = boundOutbox();
     let finishFirst!: () => void;
     const first = new Promise<void>((resolve) => { finishFirst = resolve; });
     const send = vi.fn().mockReturnValueOnce(first).mockResolvedValue(undefined);
@@ -333,7 +278,7 @@ describe("viewer state outbox", () => {
 
   it("keeps transient failures silent, backs off, and removes a permanently rejected operation", async () => {
     vi.useFakeTimers();
-    const outbox = createViewerStateOutbox("native", {});
+    const outbox = boundOutbox();
     const transient = new Error("connection closed");
     const permanent = new Error(ERROR_MESSAGES.invalidPath());
     const send = vi.fn().mockRejectedValueOnce(transient).mockRejectedValueOnce(new Error("[doc:stopped] Stopped")).mockRejectedValueOnce(permanent);
@@ -354,8 +299,7 @@ describe("viewer state outbox", () => {
     expect(outbox.getSnapshot().size).toBe(0);
   });
 
-  it("keeps native memory through bundle re-evaluation and falls back when storage access throws", async () => {
-    vi.stubGlobal("localStorage", undefined);
+  it("keeps pending state through bundle re-evaluation in a harness", async () => {
     const before = viewerStateOutbox("native-reconnect");
     const op = { kind: "opened" as const, ...doc, revision: "r" };
     before.enqueue(op);
@@ -363,8 +307,5 @@ describe("viewer state outbox", () => {
     const { viewerStateOutbox: reconnected } = await import("../client/viewer-state-outbox");
     expect(reconnected("native-reconnect")).toBe(before);
     expect(reconnected("native-reconnect").getSnapshot().get(operationKey("opened", doc.workspaceId, doc.path))).toEqual(op);
-    const outbox = createViewerStateOutbox("restricted", { get localStorage(): never { throw new Error("Storage blocked"); } });
-    outbox.enqueue(op);
-    expect([...outbox.getSnapshot().values()]).toEqual([op]);
   });
 });

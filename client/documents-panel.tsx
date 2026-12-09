@@ -140,8 +140,8 @@ function selectionParams(workspaceId: string, { path, siblings }: PanelSelection
 }
 
 // The previous time Documents was opened here, or null the first time; undefined until known.
-function useLastVisit(hostId: string | undefined, workspaceId: string): number | null | undefined {
-  const scope = `${hostId ?? ""}\0${workspaceId}`;
+function useLastVisit(hostId: string, workspaceId: string): number | null | undefined {
+  const scope = `${hostId}\0${workspaceId}`;
   const recordVisit = useRpc(docsVisitRpc);
   const [visit, setVisit] = useState(() => ({ scope, since: documentsVisits.peek(scope) }));
   useEffect(() => {
@@ -170,15 +170,15 @@ function DocumentsList({
   const [needsReview, setNeedsReview] = useState(false);
   const [newOnly, setNewOnly] = useState(false);
   const [collapsed, setCollapsed] = useState(NO_GROUPS);
-  useViewerStateHost(host?.id);
-  const [view, setView] = useDocumentView(layoutClass(layout.compact), host?.id);
+  useViewerStateHost(host.id);
+  const [view, setView] = useDocumentView(layoutClass(layout.compact), host.id);
   const [width, setWidth] = useState(0);
   // Every return below measures: react-native-web starts observing a View only if it mounts with onLayout,
   // and React keeps the loading state's View for the list.
   // Hidden under the reader it measures 0; keeping the last width keeps its rows, and so its scroll.
   const onLayout = (event: LayoutChangeEvent) => { if (event.nativeEvent.layout.width > 0) setWidth(event.nativeEvent.layout.width); };
   const searched = useDebounced(query, SEARCH_DEBOUNCE_MS);
-  const newSince = useLastVisit(host?.id, workspaceId);
+  const newSince = useLastVisit(host.id, workspaceId);
   const listRecent = useRpc(docsRecentRpc);
   const queryClient = useQueryClient();
   const tree = view === "tree";
@@ -204,7 +204,7 @@ function DocumentsList({
     [entries, recent.data, collapsed, group, needsReview, newOnly, previewHeadings],
   );
   const filterKey = filtering ? JSON.stringify([queryTerms(query), group, needsReview, newOnly]) : null;
-  const [expansion, updateExpansion] = useTreeExpansion(`${host?.id ?? ""}\0${workspaceId}`, filterKey);
+  const [expansion, updateExpansion] = useTreeExpansion(`${host.id}\0${workspaceId}`, filterKey);
   const folderRows = useMemo(
     () => (tree ? treeRows(folderTree(entries), (chain, depth) => isExpanded(expansion, chain, depth)) : []),
     [tree, entries, expansion],

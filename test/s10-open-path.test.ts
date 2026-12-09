@@ -14,6 +14,8 @@ import type { PluginHostLike, PluginStorageLike } from "../client/host-client";
 import { PLUGIN_ROOT, workspace } from "./helpers";
 import { lucideIconNames, PASEO_SOURCE_MISSING } from "./paseo-real";
 
+import { hostConnection, storageNamespace } from "./fake-plugin-client";
+
 const HOST_STUBBED_MODULES = new Set([
   "react-native",
   "@tanstack/react-query",
@@ -90,6 +92,8 @@ async function loadClient(client: Record<string, unknown> = {}) {
           return { update() {}, remove() {} };
         },
         paseo: { workspaces: { list: async () => ({ entries: [], subscription }) } },
+        host: hostConnection().host,
+        storage: storageNamespace().open(),
         ...client,
       },
       // Unknown members register, except openFile: without one in `client` this is an app that lacks it.
@@ -114,7 +118,7 @@ describe("S10: open a document by path despite the missing Files-tree hook", () 
     const position = { ...document, position: { type: "page", index: 3, zoom: 1, text: false }, updatedAt: 90 };
     const pin = { ...document, index: 2, pin: { revision: "r1", label: "Read later" } };
     let entry: Awaited<ReturnType<PluginStorageLike["get"]>> = {
-      revision: "offline", value: [{ kind: "position", ...position }, { kind: "pin", ...pin }],
+      revision: "offline", value: [{ kind: "position", ...position, queueId: "p", queuedAt: 90 }, { kind: "pin", ...pin, queueId: "pin", queuedAt: 91 }],
     };
     const transaction = vi.fn();
     const storage: PluginStorageLike = {
