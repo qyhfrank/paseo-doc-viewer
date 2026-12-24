@@ -1,0 +1,8 @@
+Upstream: remote `upstream` (nkwib/paseo-doc-viewer). Target: the tag of the GitHub release marked Latest. Method: merge.
+
+- Trackpad pinch and Ctrl with the mouse wheel zoom PDF pages, slides and images in the desktop app and browsers: upstream zooms by pinch on phones only. `client/use-pinch-zoom.ts`, `test/client-gestures.test.ts`. fork-only
+- PDFs scroll as one virtualized column, and pages travel as binary frames encoded in PDFium workers: upstream shows one page at a time as base64 PNG inside JSON, which is slow over the relay. `client/pdf-reader.tsx`, `server/pdfium.ts`, `server/page-encode.ts`, `test/pdf-pages.test.ts`, `test/page-encode.test.ts`, `test/page-frame.test.ts`. fork-only
+- Documents open as Paseo file tabs when the app offers `openFile`: upstream reads them on its own screen, which replaces the workspace and the chat. `client/file-tabs.ts`, `docs/host-api-proposals.md`, `test/client-open-target.test.ts`. fork-only
+- Viewer state queues per host while offline and replays on reconnect, and the server rejects stale position and review writes: upstream sends each change directly and accepts them in arrival order. `client/viewer-state-outbox.ts`, `server/viewer-state.ts`, `test/viewer-state-outbox.test.ts`, `test/viewer-state.test.ts`. fork-only
+- Review drafts survive reloads per host and workspace: upstream keeps them in memory. `client/review-draft.ts`, `test/client-review-draft.test.ts`, `test/client-review-image-storage.test.ts`. fork-only
+- The browser test for the Documents All chip accepts a singular document count: upstream's assertion fails on one document. `test/browser/run.mjs`. upstreamable
